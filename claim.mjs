@@ -201,16 +201,18 @@ function storedAuthExpiresAt() {
 // 提取清洗后的 Discord Token 字符串
 function getCleanDiscordToken() {
   if (!DISCORD_LOCAL_STORAGE) return '';
+  const raw = unpackSecretValue(DISCORD_LOCAL_STORAGE).trim();
   try {
-    const storage = JSON.parse(unpackSecretValue(DISCORD_LOCAL_STORAGE));
+    const storage = JSON.parse(raw);
+    if (typeof storage === 'string') return storage.replace(/^"+|"+$/g, '').trim();
     const tok = storage.token || storage.tokens || '';
     return String(tok).replace(/\\"/g, '"').replace(/^"+|"+$/g, '').trim();
   } catch {
-    return '';
+    return raw.replace(/^"+|"+$/g, '').trim();
   }
 }
 
-// 注入 Discord 会话（必须在 newPage 之前调用，确保首跳即注入 localStorage）
+// 注入 Discord 会话
 async function injectDiscordSession(context) {
   const cleanTok = getCleanDiscordToken();
   if (cleanTok) {
@@ -250,7 +252,7 @@ async function injectDiscordSession(context) {
   }
 }
 
-// 显式激活 Discord 网页会话（通过真实 DOM 元素确认登录成功，避免路由假阳性）
+// 显式激活 Discord 网页会话（通过真实 DOM 元素确认登录成功）
 async function activateDiscordSession(page, cleanToken) {
   if (!cleanToken) return false;
   discordVisited = true;
@@ -283,7 +285,6 @@ async function activateDiscordSession(page, cleanToken) {
         console.log('[relogin] discord token rejected (landed on login page)');
         return false;
       }
-      // 只有真正渲染出 Discord 侧边栏服务器导航或用户面板，才确认会话有效
       const isAppLoaded = (await page.locator('[data-list-id="guildsnav"], nav[aria-label*="服务器"], nav[aria-label*="Servers"]').count().catch(() => 0)) > 0;
       if (isAppLoaded) {
         console.log(`[relogin] discord session verified active, url: ${u}`);
@@ -298,7 +299,7 @@ async function activateDiscordSession(page, cleanToken) {
   }
 }
 
-// 导出 Discord 会话（仅在访问过 Discord 时更新，避免空 Cookie 覆盖原有设备指纹）
+// 导出 Discord 会话
 async function exportDiscordState(context) {
   if (!discordVisited) return false;
   try {
@@ -349,6 +350,20 @@ async function reloginViaDiscord(context) {
   const prevExp = storedAuthExpiresAt() || 0;
   await injectDiscordSession(context);
   const page = await context.newPage();
+
+  // 标记本页跳过旧 auth 注入，防止失效令牌干扰 OAuth 回调
+  await page.addInitScript(() => {
+    window.__skipOldAuth = true;
+    try { window.localStorage.removeItem('auth'); } catch {}
+  }).catch(() => {});
+
+  page.on('response', async (res) => {
+    if ((res.url().includes('discord.com/api/') || res.url().includes('api.axenthost.com')) && res.status() >= 400) {
+      const body = await res.text().catch(() => '');
+      console.log(`[relogin:api] ${res.status()} ${res.url().slice(0, 90)} ${body.slice(0, 140)}`);
+    }
+  });
+
   try {
     const cleanToken = getCleanDiscordToken();
     if (cleanToken) {
@@ -358,7 +373,6 @@ async function reloginViaDiscord(context) {
     console.log('[relogin] navigating to AxentHost /login...');
     await page.goto('https://app.axenthost.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-    // 轮询等待 AxentHost 登录页 SPA 渲染出 Discord 登录按钮（最多 30 秒）
     let loginBtn = null;
     for (let i = 0; i < 15; i++) {
       const btn = page.locator('button:has-text("Discord"), a:has-text("Discord")').first();
@@ -366,7 +380,6 @@ async function reloginViaDiscord(context) {
         loginBtn = btn;
         break;
       }
-      // 如果已经自动跳转进站内页面，直接跳出
       if (/app\.axenthost\.com\/(claim|servers|credits)/.test(page.url())) {
         break;
       }
@@ -381,19 +394,19 @@ async function reloginViaDiscord(context) {
     }
 
     if (loginBtn) {
-      await loginBtn.click({ force: true });
+      await loginBtn.click();
       console.log('[relogin] clicked Login with Discord button');
       await page.waitForURL(/discord\.com/, { timeout: 45000 }).catch(() => {});
     }
 
-    // 在 Discord OAuth 页面轮询等待授权按钮出现（支持英文 Authorise/Authorize 及中文 授权/授權）
+    // 在 Discord OAuth 页面持续等待授权按钮变为 enabled，并持续点击直到真正跳离 discord.com
     if (page.url().includes('discord.com')) {
       discordVisited = true;
-      let approved = false;
-      for (let i = 0; i < 15; i++) {
+      let leftDiscord = false;
+      for (let i = 0; i < 20; i++) {
         await sleep(2000);
         if (!page.url().includes('discord.com')) {
-          approved = true;
+          leftDiscord = true;
           break;
         }
         const hasLoginForm = (await page.locator('input[name="email"], input[type="email"], input[type="password"]').count().catch(() => 0)) > 0;
@@ -401,44 +414,54 @@ async function reloginViaDiscord(context) {
           await takeScreenshot(page, 'relogin-discord-session-dead');
           return { ok: false, reason: 'discord-session-expired' };
         }
-        // 向下滚动权限说明框，防止授权按钮被折叠或禁用
+        // 将弹窗内所有可滚动容器拉到底部，确保授权按钮解锁
         await page.evaluate(() => {
-          document.querySelectorAll('[class*="scroller"], [class*="content"]').forEach((el) => {
-            el.scrollTop = el.scrollHeight;
+          document.querySelectorAll('div, main, section').forEach((el) => {
+            if (el.scrollHeight > el.clientHeight) {
+              el.scrollTop = el.scrollHeight;
+            }
           });
         }).catch(() => {});
 
         const authBtn = page.locator(
           'button:has-text("Authorise"), button:has-text("Authorize"), button:has-text("授权"), button:has-text("授權")'
         ).last();
-        if ((await authBtn.count().catch(() => 0)) > 0 && await authBtn.isVisible().catch(() => false)) {
-          await authBtn.click({ force: true });
-          console.log('[relogin] clicked OAuth approve button on discord page');
-          approved = true;
-          break;
+        const visible = await authBtn.isVisible().catch(() => false);
+        const enabled = visible ? await authBtn.isEnabled().catch(() => false) : false;
+
+        if (visible && enabled) {
+          await authBtn.click({ timeout: 5000 }).catch(() => {});
+          console.log(`[relogin] clicked enabled OAuth approve button (attempt ${i + 1})`);
+          // 等待重定向离开 discord.com
+          await page.waitForURL(/app\.axenthost\.com/, { timeout: 10000 }).catch(() => {});
+          if (!page.url().includes('discord.com')) {
+            leftDiscord = true;
+            break;
+          }
+        } else if (visible && !enabled) {
+          console.log(`[relogin] OAuth approve button visible but disabled, waiting... (${i + 1})`);
         }
       }
 
-      if (!approved) {
-        const bodySample = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 160)).catch(() => '');
-        console.log(`[relogin] authorize button not found on ${page.url()}, text=${JSON.stringify(bodySample)}`);
+      if (!leftDiscord) {
+        const bodySample = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 180)).catch(() => '');
+        console.log(`[relogin] failed to complete discord oauth on ${page.url()}, text=${JSON.stringify(bodySample)}`);
         await takeScreenshot(page, 'relogin-no-authorize-button');
-        return { ok: false, reason: 'authorize-button-not-found', url: page.url() };
+        return { ok: false, reason: 'oauth-did-not-redirect', url: page.url() };
       }
     }
 
-    await page.waitForURL(/app\.axenthost\.com/, { timeout: 60000 }).catch(() => {});
+    console.log(`[relogin] redirected back to ${page.url()}, waiting for fresh auth token...`);
     for (let i = 0; i < 15; i++) {
       await sleep(2000);
-      if (!/app\.axenthost\.com/.test(page.url())) {
-        await page.goto('https://app.axenthost.com/claim', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-      }
       const authJson = await page.evaluate(() => window.localStorage.getItem('auth')).catch(() => null);
       if (authJson) {
         try {
           const a = JSON.parse(authJson);
           const exp = a?.token?.expiresAt ? Date.parse(a.token.expiresAt) : 0;
-          if (exp > prevExp + 60000 && exp - Date.now() > 3 * 3600 * 1000) {
+          // 只要新令牌有效期在未来 3 小时以上（且不等于刚触发 401 失效的旧令牌），即视为换票成功
+          const isDifferentFromDead = reloginTried && authJson !== JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE || '{}')).auth;
+          if ((exp > prevExp + 60000 || isDifferentFromDead) && exp - Date.now() > 3 * 3600 * 1000) {
             freshAuthJson = authJson;
             console.log(`[relogin] fresh token minted, expiresAt=${a.token.expiresAt}, user=${a?.user?.pseudo || a?.user?.email || '?'}`);
             await exportFreshState(context, null).catch(() => {});
@@ -446,9 +469,15 @@ async function reloginViaDiscord(context) {
           }
         } catch {}
       }
+      if (i === 5 && !/\/(claim|servers|credits)/.test(page.url())) {
+        await page.goto('https://app.axenthost.com/claim', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      }
     }
+    const diagUrl = page.url();
+    const diagText = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 160)).catch(() => '');
+    console.log(`[relogin] no new auth after callback, url=${diagUrl}, text=${JSON.stringify(diagText)}`);
     await takeScreenshot(page, 'relogin-no-new-auth');
-    return { ok: false, reason: 'relogin-no-new-token' };
+    return { ok: false, reason: 'relogin-no-new-token', url: diagUrl };
   } catch (e) {
     return { ok: false, reason: 'relogin-exception', error: e.message };
   } finally {
@@ -650,12 +679,12 @@ async function checkTurnstileFailed(page) {
         for (const node of root.childNodes) {
           if (node.nodeType === Node.TEXT_NODE) str += ' ' + node.textContent;
           if (node.nodeType === Node.ELEMENT_NODE) {
-            if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
-            str += ' ' + extractText(node);
+              if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
+              str += ' ' + extractText(node);
+            }
           }
-        }
-        return str;
-      };
+          return str;
+        };
       const t = extractText(document.body);
       return /verification failed|验证失败|驗證失敗/i.test(t);
     }).catch(() => false);
@@ -1141,7 +1170,7 @@ async function buildContext(browser) {
       const storage = JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE));
       await context.addInitScript((items) => {
         for (const [k, v] of Object.entries(items)) {
-          if (k === 'auth' && window.localStorage.getItem('auth')) continue;
+          if (k === 'auth' && (window.__skipOldAuth || window.localStorage.getItem('auth'))) continue;
           window.localStorage.setItem(k, v);
         }
       }, storage);
