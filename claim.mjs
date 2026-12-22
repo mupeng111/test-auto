@@ -1,4 +1,4 @@
-import { chromium } from 'playwright';
+import { chromium } from 'patchright';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
@@ -33,7 +33,7 @@ const CLAIM_URL = 'https://app.axenthost.com/claim';
 const MAX_ATTEMPTS = 2;
 let lastTurnstileInvisible = false;
 
-// 高频第三方广告 Cookie-Sync 追踪域名，拦截以保护代理连接与 Cloudflare 通道
+// 高频第三方广告 Cookie-Sync 追踪域名，返回 204 静默拦截以保护代理连接
 const JUNK_TRACKER_RE = /(sharethrough|taboola|pubmatic|rubiconproject|admanmedia|3lift|id5-sync|hadron\.ad\.gt|openx|sonobi|inmobi|intentiq|nexx360|ingage|yieldmo|dotomi|tapad|rlcdn|demdex|krushmedia|amazon-adsystem|criteo|adkernel|connectad|smartadserver|casalemedia|33across|sitescout|bidswitch|loopme|eskimi|marphezis|omnitagjs|addthis|truoptik|quantumdex|stickyadstv|syncingbridge|playdigo|cinarra|rundsp|mrpdata|e-planning|technoratimedia|nextmillmedia|vdo\.ai|4dex\.io|sparteo|pgammedia|pixfuture|r2b2|alkimi|drift-pixel|adex-rtb|lkqd|fiftyt|aroa\.io|deepintent|exelator|smaato|tappx|presage\.io|zemanta|cootlogix|servenobid|yellowblue|kueezrtb|lunamedia|adpone|lemmadigital|tpmn\.io|admatic\.de|connatix|pro-market|mgid|liadm|stackadapt|contextweb|ipredictive|nexverse|ladsp|overwolf|smilewanted|unrulymedia|bidr\.io|0cf\.io|rtbsystem|adentifi|logan\.ai|pubrise|taetee|a-mo\.net|a-mx\.com|lijit|optidigital|pbhid|a\.ad\.gt)/i;
 
 const SCREENSHOT_DIR = 'screenshots';
@@ -423,14 +423,10 @@ async function reloginViaDiscord(browser) {
     timezoneId: geo.timezone || 'America/New_York',
   });
 
-  await reloginContext.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  });
-
   await injectDiscordSession(reloginContext);
   const page = await reloginContext.newPage();
 
-  // 记录 Discord OAuth 与 AxentHost 回调全链路响应（含 3xx 重定向与 4xx/5xx 报错）
+  // 记录 Discord OAuth 与 AxentHost 回调全链路响应
   page.on('response', async (res) => {
     const u = res.url();
     const status = res.status();
@@ -496,7 +492,6 @@ async function reloginViaDiscord(browser) {
           await takeScreenshot(page, 'relogin-discord-session-dead');
           return { ok: false, reason: 'discord-session-expired' };
         }
-        // 已发出授权 POST 时只等待跳转，不再重复点击避免授权码失效
         if (oauthPostFired) continue;
 
         await page.evaluate(() => {
@@ -1239,7 +1234,6 @@ async function launchBrowser() {
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
-      '--disable-blink-features=AutomationControlled',
       '--window-size=1920,1080',
     ],
   };
@@ -1258,7 +1252,7 @@ async function launchBrowser() {
     console.log('[browser] chrome channel failed, falling back to bundled chromium');
     browser = await chromium.launch(launchOpts);
   }
-  console.log(`[browser] launched with ${browserKind}`);
+  console.log(`[browser] launched with ${browserKind} (patchright)`);
   return browser;
 }
 
@@ -1270,12 +1264,7 @@ async function buildContext(browser, overrideAxentCookies = null) {
     timezoneId: geo.timezone || 'America/New_York',
   });
 
-  await context.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  });
-  console.log('[browser] fingerprint init script added');
-
-  // 拦截海量第三方广告 Cookie-Sync 追踪请求，防止挤爆代理并发导致 Cloudflare 验证断连
+  // 静默返回 204 拦截第三方广告追踪请求，节省代理并发且不产生控制台 ERR_FAILED 刷屏
   await context.route('**/*', (route) => {
     const url = route.request().url();
     if (
@@ -1286,7 +1275,7 @@ async function buildContext(browser, overrideAxentCookies = null) {
       return route.continue();
     }
     if (JUNK_TRACKER_RE.test(url)) {
-      return route.abort();
+      return route.fulfill({ status: 204, body: '' });
     }
     return route.continue();
   });
