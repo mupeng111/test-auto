@@ -26,7 +26,6 @@ jobs:
 
       - name: 安装项目依赖及浏览器
         run: |
-          npm install
           npx patchright install chromium
 
       - name: 配置并启动 sing-box 本地代理
