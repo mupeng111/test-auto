@@ -1,5 +1,6 @@
 import { chromium } from 'patchright';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import { execFile } from 'child_process';
@@ -27,14 +28,15 @@ const DISCORD_COOKIES = process.env.DISCORD_COOKIES || '';
 const DISCORD_LOCAL_STORAGE = process.env.DISCORD_LOCAL_STORAGE || '';
 
 let freshAuthJson = null;
+let latestKnownBalance = null;
 let reloginTried = false;
 let discordVisited = false;
 const CLAIM_URL = 'https://app.axenthost.com/claim';
 const MAX_ATTEMPTS = 2;
 let lastTurnstileInvisible = false;
 
-// 高频第三方广告 Cookie-Sync 追踪域名，返回 204 静默拦截以保护代理连接
-const JUNK_TRACKER_RE = /(sharethrough|taboola|pubmatic|rubiconproject|admanmedia|3lift|id5-sync|hadron\.ad\.gt|openx|sonobi|inmobi|intentiq|nexx360|ingage|yieldmo|dotomi|tapad|rlcdn|demdex|krushmedia|amazon-adsystem|criteo|adkernel|connectad|smartadserver|casalemedia|33across|sitescout|bidswitch|loopme|eskimi|marphezis|omnitagjs|addthis|truoptik|quantumdex|stickyadstv|syncingbridge|playdigo|cinarra|rundsp|mrpdata|e-planning|technoratimedia|nextmillmedia|vdo\.ai|4dex\.io|sparteo|pgammedia|pixfuture|r2b2|alkimi|drift-pixel|adex-rtb|lkqd|fiftyt|aroa\.io|deepintent|exelator|smaato|tappx|presage\.io|zemanta|cootlogix|servenobid|yellowblue|kueezrtb|lunamedia|adpone|lemmadigital|tpmn\.io|admatic\.de|connatix|pro-market|mgid|liadm|stackadapt|contextweb|ipredictive|nexverse|ladsp|overwolf|smilewanted|unrulymedia|bidr\.io|0cf\.io|rtbsystem|adentifi|logan\.ai|pubrise|taetee|a-mo\.net|a-mx\.com|lijit|optidigital|pbhid|a\.ad\.gt)/i;
+// 仅用于过滤日志噪音，不做网络拦截（避免启用 CDP Fetch.enable 暴露给 Cloudflare）
+const NOISY_LOG_RE = /(sharethrough|taboola|pubmatic|rubiconproject|admanmedia|3lift|id5-sync|hadron\.ad\.gt|openx|sonobi|inmobi|intentiq|nexx360|ingage|yieldmo|dotomi|tapad|rlcdn|demdex|krushmedia|amazon-adsystem|criteo|adkernel|connectad|smartadserver|casalemedia|33across|sitescout|bidswitch|loopme|eskimi|marphezis|omnitagjs|addthis|truoptik|quantumdex|stickyadstv|syncingbridge|playdigo|cinarra|rundsp|mrpdata|e-planning|technoratimedia|nextmillmedia|vdo\.ai|4dex\.io|sparteo|pgammedia|pixfuture|r2b2|alkimi|vntsm\.com|prebid|nitropay|scalibur|a\.ad\.gt)/i;
 
 const SCREENSHOT_DIR = 'screenshots';
 if (!fs.existsSync(SCREENSHOT_DIR)) {
@@ -42,8 +44,9 @@ if (!fs.existsSync(SCREENSHOT_DIR)) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const randInt = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 
-// 按出口 IP 的真实地理位置对齐浏览器时区
+// 按出口 IP 的真实地理位置对齐时区（通过 OS 环境变量 TZ 传入，避免 CDP 时区覆写）
 let egressGeoCache = null;
 async function detectEgressGeo() {
   if (egressGeoCache) return egressGeoCache;
@@ -135,7 +138,7 @@ async function sweepFullscreenAds(page) {
   }
 }
 
-// 模拟 ESC，清理遮挡弹窗/广告
+// 清理遮挡弹窗/广告
 async function dismissAdModals(page) {
   try {
     if (page.url().includes('#google_vignette')) {
@@ -160,31 +163,15 @@ async function dismissAdModals(page) {
   } catch {}
 }
 
-// 定位可见的 Turnstile 组件外框
+// 仅从父页面定位 Turnstile 外框 iframe（绝不进入 Cloudflare iframe 内部查询）
 async function getTurnstileWidget(page) {
-  for (const frame of page.frames()) {
-    if (frame.url().includes('challenges.cloudflare.com')) {
-      const frameEl = await frame.frameElement().catch(() => null);
-      if (frameEl) {
-        const box = await frameEl.boundingBox().catch(() => null);
-        if (box && box.width >= 150 && box.width <= 400 && box.height >= 40 && box.height <= 120) {
-          return { frameEl, box };
-        }
-      }
-    }
-  }
-
-  const iframes = await page.locator('iframe').all();
+  const iframes = await page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]').all().catch(() => []);
   for (const iframe of iframes) {
-    const srcAttr = (await iframe.getAttribute('src').catch(() => '')) || '';
-    if (srcAttr.includes('challenges.cloudflare.com') || srcAttr.includes('turnstile')) {
-      const box = await iframe.boundingBox().catch(() => null);
-      if (box && box.width >= 150 && box.width <= 400 && box.height >= 40 && box.height <= 120) {
-        return { frameEl: iframe, box };
-      }
+    const box = await iframe.boundingBox().catch(() => null);
+    if (box && box.width >= 150 && box.width <= 450 && box.height >= 40 && box.height <= 140) {
+      return { frameEl: iframe, box };
     }
   }
-
   return null;
 }
 
@@ -233,7 +220,132 @@ function storedAuthExpiresAt() {
   return storedAuthInfo().exp;
 }
 
-// 读取当前账号最新积分余额（优先走 /v5/users/me 接口，失败时降级打开 /credits 页提取）
+// 提取清洗后的 Discord Token 字符串
+function getCleanDiscordToken() {
+  if (!DISCORD_LOCAL_STORAGE) return '';
+  const raw = unpackSecretValue(DISCORD_LOCAL_STORAGE).trim();
+  try {
+    const storage = JSON.parse(raw);
+    if (typeof storage === 'string') return storage.replace(/^"+|"+$/g, '').trim();
+    const tok = storage.token || storage.tokens || '';
+    return String(tok).replace(/\\"/g, '"').replace(/^"+|"+$/g, '').trim();
+  } catch {
+    return raw.replace(/^"+|"+$/g, '').trim();
+  }
+}
+
+// 启动 Patchright 规范的持久化隐身会话（viewport: null + 无 addInitScript + 无 route 拦截）
+async function createStealthSession(label) {
+  const geo = await detectEgressGeo();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `axent-${label}-`));
+  const launchOpts = {
+    headless: false,
+    viewport: null,
+    env: {
+      ...process.env,
+      ...(geo.timezone ? { TZ: geo.timezone } : {}),
+    },
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--window-size=1920,1080',
+      '--lang=en-US',
+    ],
+  };
+
+  if (PROXY_SERVER) {
+    launchOpts.proxy = { server: PROXY_SERVER };
+    console.log(`[proxy:${label}] using`, PROXY_SERVER);
+  }
+
+  let context;
+  let browserKind = 'chromium (bundled)';
+  try {
+    context = await chromium.launchPersistentContext(userDataDir, { ...launchOpts, channel: 'chrome' });
+    browserKind = 'chrome (system)';
+  } catch {
+    console.log(`[browser:${label}] chrome channel failed, falling back to bundled chromium`);
+    context = await chromium.launchPersistentContext(userDataDir, launchOpts);
+  }
+  console.log(`[browser:${label}] launched persistent context with ${browserKind} (patchright stealth)`);
+
+  return {
+    context,
+    userDataDir,
+    async close() {
+      await context.close().catch(() => {});
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+// 通过访问同源 /robots.txt 一次性原生写入 localStorage（完全不使用 addInitScript）
+async function seedOriginStorage(context, origin, items) {
+  if (!items || Object.keys(items).length === 0) return;
+  const page = await context.newPage();
+  try {
+    await page.goto(`${origin}/robots.txt`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.evaluate((entries) => {
+      for (const [k, v] of Object.entries(entries)) {
+        try { window.localStorage.setItem(k, v); } catch {}
+      }
+    }, items);
+  } finally {
+    await page.close({ runBeforeUnload: false }).catch(() => {});
+  }
+}
+
+// 创建带 AxentHost 登录态的主会话
+async function buildMainSession(overrideAxentCookies = null) {
+  const session = await createStealthSession('main');
+  const { context } = session;
+
+  if (overrideAxentCookies && overrideAxentCookies.length > 0) {
+    await context.addCookies(overrideAxentCookies);
+    console.log(`[auth] injected ${overrideAxentCookies.length} fresh axent cookies`);
+  } else if (AXENT_COOKIES) {
+    try {
+      const parsed = JSON.parse(AXENT_COOKIES);
+      const cfCookieName = /^(cf_clearance|__cf_bm|__cflb|__cfruid|cf_chl_|cf_ob_|cf_use_ob)/;
+      const kept = parsed.filter((item) => {
+        const host = (item.domain || '').replace(/^\./, '').toLowerCase();
+        const isCfHost = host === 'cloudflare.com' || host.endsWith('.cloudflare.com');
+        return !isCfHost && !cfCookieName.test(item.name || '');
+      });
+      const dropped = parsed.length - kept.length;
+      if (dropped > 0) console.log(`[auth] dropped ${dropped} stored Cloudflare cookies at injection`);
+      const cookies = kept.map((item) => ({
+        name: item.name,
+        value: item.value,
+        domain: item.domain,
+        path: item.path || '/',
+        expires: item.expirationDate || item.expires || -1,
+        httpOnly: item.httpOnly || false,
+        secure: item.secure || false,
+        sameSite: ['Strict', 'Lax', 'None'].includes(item.sameSite) ? item.sameSite : 'Lax',
+      }));
+      await context.addCookies(cookies);
+      console.log('[auth] cookies injected successfully');
+    } catch (e) {
+      console.error('[auth] failed to parse AXENT_COOKIES:', e.message);
+    }
+  }
+
+  if (AXENT_LOCAL_STORAGE || freshAuthJson) {
+    try {
+      const storage = AXENT_LOCAL_STORAGE ? JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE)) : {};
+      if (freshAuthJson) storage.auth = freshAuthJson;
+      await seedOriginStorage(context, 'https://app.axenthost.com', storage);
+      console.log('[auth] localStorage seeded natively via persistent profile');
+    } catch (e) {
+      console.error('[auth] failed to seed AXENT_LOCAL_STORAGE:', e.message);
+    }
+  }
+
+  return session;
+}
+
+// 读取当前账号最新积分余额（优先请求 /v5/users/me，失败则使用本轮接口已捕获值）
 async function fetchFinalBalance(context) {
   try {
     let authStr = freshAuthJson || '';
@@ -255,6 +367,8 @@ async function fetchFinalBalance(context) {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
+          Origin: 'https://app.axenthost.com',
+          Referer: 'https://app.axenthost.com/',
         },
         timeout: 15000,
       }).catch(() => null);
@@ -262,112 +376,24 @@ async function fetchFinalBalance(context) {
         const json = await res.json().catch(() => null);
         const credits = extractCreditsFromJson(json);
         if (credits !== null) {
+          latestKnownBalance = credits;
           console.log(`[balance] current credits: ${credits} (via /v5/users/me)`);
           return credits;
         }
       }
     }
-
-    // 兜底：通过页面访问 /credits 监听接口或解析页面文本
-    const page = await context.newPage();
-    let apiCredits = null;
-    page.on('response', async (res) => {
-      if (res.url().includes('api.axenthost.com/v5/users/me') && res.ok()) {
-        const json = await res.json().catch(() => null);
-        const c = extractCreditsFromJson(json);
-        if (c !== null) apiCredits = c;
-      }
-    });
-    try {
-      if (freshAuthJson) {
-        await page.addInitScript((t) => {
-          window.localStorage.setItem('auth', t);
-        }, freshAuthJson).catch(() => {});
-      }
-      await page.goto('https://app.axenthost.com/credits', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
-      for (let i = 0; i < 6; i++) {
-        if (apiCredits !== null) {
-          console.log(`[balance] current credits: ${apiCredits} (via page api)`);
-          return apiCredits;
-        }
-        await sleep(1500);
-      }
-      const domCredits = await page.evaluate(() => {
-        const raw = (document.body?.innerText || '')
-          .replace(/Claim\s+3\s+(?:free\s+)?credits/gi, '')
-          .replace(/\+3\s*credits/gi, '');
-        const m = raw.match(/(?:balance|your credits|credits?)[^\d]{0,20}(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*credits?\b/i);
-        const num = m ? (m[1] || m[2]) : null;
-        return num !== null ? Number(num) : null;
-      }).catch(() => null);
-      if (domCredits !== null && !Number.isNaN(domCredits)) {
-        console.log(`[balance] current credits: ${domCredits} (via page dom)`);
-        return domCredits;
-      }
-    } finally {
-      await page.close({ runBeforeUnload: false }).catch(() => {});
-    }
   } catch (e) {
-    console.log(`[balance] failed to read balance: ${e.message}`);
+    console.log(`[balance] api lookup notice: ${e.message}`);
+  }
+
+  if (latestKnownBalance !== null) {
+    console.log(`[balance] current credits: ${latestKnownBalance} (via captured api response)`);
+    return latestKnownBalance;
   }
   return null;
 }
 
-// 提取清洗后的 Discord Token 字符串（兼容 JSON 格式与纯 Token 字符串）
-function getCleanDiscordToken() {
-  if (!DISCORD_LOCAL_STORAGE) return '';
-  const raw = unpackSecretValue(DISCORD_LOCAL_STORAGE).trim();
-  try {
-    const storage = JSON.parse(raw);
-    if (typeof storage === 'string') return storage.replace(/^"+|"+$/g, '').trim();
-    const tok = storage.token || storage.tokens || '';
-    return String(tok).replace(/\\"/g, '"').replace(/^"+|"+$/g, '').trim();
-  } catch {
-    return raw.replace(/^"+|"+$/g, '').trim();
-  }
-}
-
-// 注入 Discord 会话
-async function injectDiscordSession(context) {
-  const cleanTok = getCleanDiscordToken();
-  if (cleanTok) {
-    await context.addInitScript((tok) => {
-      if (!window.location.hostname.endsWith('discord.com')) return;
-      try {
-        window.localStorage.setItem('token', `"${tok}"`);
-      } catch {}
-    }, cleanTok);
-    console.log('[relogin] discord localStorage injection armed');
-  } else if (DISCORD_LOCAL_STORAGE) {
-    console.error('[relogin] DISCORD_LOCAL_STORAGE is set but token is empty after parsing');
-  }
-
-  if (DISCORD_COOKIES) {
-    try {
-      const parsed = JSON.parse(DISCORD_COOKIES);
-      const cookies = parsed
-        .filter((item) => (item.domain || '').replace(/^\./, '').toLowerCase().endsWith('discord.com'))
-        .map((item) => ({
-          name: item.name,
-          value: item.value,
-          domain: item.domain,
-          path: item.path || '/',
-          expires: item.expirationDate || item.expires || -1,
-          httpOnly: item.httpOnly || false,
-          secure: item.secure || false,
-          sameSite: ['Strict', 'Lax', 'None'].includes(item.sameSite) ? item.sameSite : 'Lax',
-        }));
-      if (cookies.length > 0) {
-        await context.addCookies(cookies);
-        console.log(`[relogin] injected ${cookies.length} discord cookies`);
-      }
-    } catch (e) {
-      console.error('[relogin] failed to parse DISCORD_COOKIES:', e.message);
-    }
-  }
-}
-
-// 导出 Discord 会话（仅在访问过 Discord 时更新，避免空 Cookie 覆盖原有设备指纹）
+// 导出 Discord 会话
 async function exportDiscordState(context) {
   if (!discordVisited) return false;
   try {
@@ -413,20 +439,46 @@ async function exportDiscordState(context) {
   return false;
 }
 
-// 走 Discord OAuth 换新 24h 令牌（使用完全隔离的新 context，避免旧 Axent 凭据污染回调）
-async function reloginViaDiscord(browser) {
+// 走 Discord OAuth 换新 24h 令牌（使用完全隔离的新 persistent context）
+async function reloginViaDiscord() {
   const { exp: prevExp, accessToken: prevAccessToken } = storedAuthInfo();
-  const geo = await detectEgressGeo();
-  const reloginContext = await browser.newContext({
-    viewport: { width: 1920, height: 1080 },
-    locale: 'en-US',
-    timezoneId: geo.timezone || 'America/New_York',
-  });
+  const reloginSession = await createStealthSession('relogin');
+  const { context: reloginContext } = reloginSession;
 
-  await injectDiscordSession(reloginContext);
+  if (DISCORD_COOKIES) {
+    try {
+      const parsed = JSON.parse(DISCORD_COOKIES);
+      const cookies = parsed
+        .filter((item) => (item.domain || '').replace(/^\./, '').toLowerCase().endsWith('discord.com'))
+        .map((item) => ({
+          name: item.name,
+          value: item.value,
+          domain: item.domain,
+          path: item.path || '/',
+          expires: item.expirationDate || item.expires || -1,
+          httpOnly: item.httpOnly || false,
+          secure: item.secure || false,
+          sameSite: ['Strict', 'Lax', 'None'].includes(item.sameSite) ? item.sameSite : 'Lax',
+        }));
+      if (cookies.length > 0) {
+        await reloginContext.addCookies(cookies);
+        console.log(`[relogin] injected ${cookies.length} discord cookies`);
+      }
+    } catch (e) {
+      console.error('[relogin] failed to parse DISCORD_COOKIES:', e.message);
+    }
+  }
+
+  const cleanTok = getCleanDiscordToken();
+  if (cleanTok) {
+    await seedOriginStorage(reloginContext, 'https://discord.com', { token: `"${cleanTok}"` });
+    console.log('[relogin] discord localStorage seeded natively');
+  } else if (DISCORD_LOCAL_STORAGE) {
+    console.error('[relogin] DISCORD_LOCAL_STORAGE is set but token is empty after parsing');
+  }
+
   const page = await reloginContext.newPage();
 
-  // 记录 Discord OAuth 与 AxentHost 回调全链路响应
   page.on('response', async (res) => {
     const u = res.url();
     const status = res.status();
@@ -442,7 +494,7 @@ async function reloginViaDiscord(browser) {
   });
 
   try {
-    console.log('[relogin] navigating to AxentHost /login in isolated context...');
+    console.log('[relogin] navigating to AxentHost /login in isolated profile...');
     await page.goto('https://app.axenthost.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
     let loginBtn = null;
@@ -467,7 +519,6 @@ async function reloginViaDiscord(browser) {
     if (page.url().includes('discord.com')) {
       discordVisited = true;
       let oauthPostFired = false;
-      let reloadedForStorage = false;
       page.on('request', (req) => {
         if (req.url().includes('discord.com/api/v9/oauth2/authorize') && req.method() === 'POST') {
           oauthPostFired = true;
@@ -483,12 +534,6 @@ async function reloginViaDiscord(browser) {
         }
         const hasLoginForm = (await page.locator('input[name="email"], input[type="email"], input[type="password"]').count().catch(() => 0)) > 0;
         if (hasLoginForm) {
-          if (!reloadedForStorage && getCleanDiscordToken()) {
-            reloadedForStorage = true;
-            console.log('[relogin] discord login form seen, reloading once to apply injected token...');
-            await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-            continue;
-          }
           await takeScreenshot(page, 'relogin-discord-session-dead');
           return { ok: false, reason: 'discord-session-expired' };
         }
@@ -559,8 +604,8 @@ async function reloginViaDiscord(browser) {
     return { ok: false, reason: 'relogin-exception', error: e.message };
   } finally {
     discordVisited = false;
-    await page.close().catch(() => {});
-    await reloginContext.close().catch(() => {});
+    await page.close({ runBeforeUnload: false }).catch(() => {});
+    await reloginSession.close();
   }
 }
 
@@ -691,10 +736,10 @@ async function ensureOnClaimPage(page) {
   return await isDirectlyReady();
 }
 
-// 校验 Turnstile 是否真正放行
+// 仅在父页面检查 Turnstile 放行信号（绝不向 Cloudflare iframe 内部注入 evaluate）
 async function checkTurnstilePassed(page) {
   try {
-    const main = await page.evaluate(() => {
+    return await page.evaluate(() => {
       const inputs = Array.from(document.querySelectorAll('input[name="cf-turnstile-response"], input[name*="turnstile-response"]'));
       const hasToken = inputs.some((i) => i.value && i.value.length > 20);
 
@@ -718,257 +763,87 @@ async function checkTurnstilePassed(page) {
 
       return hasToken || isVerifiedText || (isBtnActionable && !isSecuring);
     }).catch(() => false);
-    if (main) return true;
-
-    const cfFrame = page.frames().find((f) => f.url().includes('challenges.cloudflare.com'));
-    if (cfFrame) {
-      const inFrame = await cfFrame.evaluate(() => {
-        const extractText = (root) => {
-          if (!root) return '';
-          let str = '';
-          for (const node of root.childNodes) {
-            if (node.nodeType === Node.TEXT_NODE) str += ' ' + node.textContent;
-            if (node.nodeType === Node.ELEMENT_NODE) {
-              if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
-              str += ' ' + extractText(node);
-            }
-          }
-          return str;
-        };
-        const t = extractText(document.body);
-        return t.includes('Success') || t.includes('成功') || t.includes('Verified');
-      }).catch(() => false);
-      if (inFrame) return true;
-    }
-    return false;
   } catch {
     return false;
   }
 }
 
-// 检测 Turnstile 是否明确判定失败
-async function checkTurnstileFailed(page) {
-  try {
-    const cfFrame = page.frames().find((f) => f.url().includes('challenges.cloudflare.com'));
-    if (!cfFrame) return false;
-    return await cfFrame.evaluate(() => {
-      const extractText = (root) => {
-        if (!root) return '';
-        let str = '';
-        for (const node of root.childNodes) {
-          if (node.nodeType === Node.TEXT_NODE) str += ' ' + node.textContent;
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
-            str += ' ' + extractText(node);
-          }
-        }
-        return str;
-      };
-      const t = extractText(document.body);
-      return /verification failed|验证失败|驗證失敗/i.test(t);
-    }).catch(() => false);
-  } catch {
-    return false;
-  }
-}
-
-// 诊断挑战 Frame 状态
-async function dumpChallengeFrames(page, tag) {
-  try {
-    const allFrames = page.frames();
-    console.log(`[frames:${tag}] total=${allFrames.length} cf=${allFrames.filter((f) => f.url().includes('challenges.cloudflare.com')).length}`);
-    for (const frame of page.frames()) {
-      if (frame.url().includes('challenges.cloudflare.com')) {
-        const el = await frame.frameElement().catch(() => null);
-        if (!el) { console.log(`[frames:${tag}] frame without element`); continue; }
-        const box = await el.boundingBox().catch(() => null);
-        const style = await el.evaluate((n) => {
-          const s = window.getComputedStyle(n);
-          return { pe: s.pointerEvents, vis: s.visibility, op: s.opacity, disp: s.display };
-        }).catch(() => null);
-        const txt = await frame.evaluate(() => {
-          const extractText = (root) => {
-            if (!root) return '';
-            let str = '';
-            for (const node of root.childNodes) {
-              if (node.nodeType === Node.TEXT_NODE) str += ' ' + node.textContent;
-              if (node.nodeType === Node.ELEMENT_NODE) {
-                if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
-                str += ' ' + extractText(node);
-              }
-            }
-            return str;
-          };
-          return extractText(document.body).replace(/\s+/g, ' ').slice(0, 120);
-        }).catch(() => null);
-        console.log(`[frames:${tag}] box=${JSON.stringify(box)} style=${JSON.stringify(style)} text=${JSON.stringify(txt)}`);
-      }
-    }
-  } catch (e) {
-    console.log(`[frames:${tag}] dump failed: ${e.message}`);
-  }
-}
-
-// 检查挑战组件是否已挂载到 DOM 中
-async function checkChallengeRendered(page) {
-  try {
-    const fl = page.frameLocator('iframe[src*="challenges.cloudflare.com"]').first();
-    const candidates = [
-      fl.locator('label.cb-lb'),
-      fl.locator('input[type="checkbox"]'),
-      fl.locator('.ctp-checkbox-label'),
-      fl.getByRole('checkbox'),
-      fl.locator('label'),
-      fl.locator('#challenge-stage')
-    ];
-    for (const target of candidates) {
-      const count = await target.count().catch(() => 0);
-      if (count > 0 && await target.first().isVisible().catch(() => false)) {
-        return { rendered: true, target: target.first() };
-      }
-    }
-  } catch {}
-
+// 黑盒单次拟人点击 Turnstile 复选框（只用原生鼠标轨迹点击一次，绝不补发二次 click）
+async function clickTurnstileCheckboxOnce(page) {
   const widget = await getTurnstileWidget(page);
-  if (widget && widget.box) {
-    return { rendered: true, target: null };
-  }
-  return { rendered: false, target: null };
+  if (!widget || !widget.frameEl) return false;
+
+  await widget.frameEl.scrollIntoViewIfNeeded().catch(() => {});
+  await sleep(400);
+  const box = await widget.frameEl.boundingBox().catch(() => widget.box);
+  if (!box || box.width < 150 || box.height < 40) return false;
+
+  const cx = Math.round(box.x + 28 + randInt(-3, 3));
+  const cy = Math.round(box.y + box.height / 2 + randInt(-3, 3));
+  const startX = Math.max(10, cx - randInt(120, 240));
+  const startY = Math.max(10, cy - randInt(40, 110));
+
+  await page.mouse.move(startX, startY, { steps: 8 });
+  await sleep(randInt(120, 240));
+  await page.mouse.move(cx + randInt(-6, 6), cy + randInt(-4, 4), { steps: 12 });
+  await sleep(randInt(80, 160));
+  await page.mouse.move(cx, cy, { steps: 5 });
+  await sleep(randInt(140, 260));
+  await page.mouse.down();
+  await sleep(randInt(65, 115));
+  await page.mouse.up();
+
+  console.log(`[turnstile] single black-box mouse click at cx=${cx} cy=${cy} (box=${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.width)}x${Math.round(box.height)})`);
+  return true;
 }
 
-// 帧内元素精准点击（含兜底滚动可见与坐标重测）
-async function tryInFrameClick(page) {
-  const fl = page.frameLocator('iframe[src*="challenges.cloudflare.com"]').first();
-  const candidates = [
-    fl.locator('label.cb-lb'),
-    fl.locator('input[type="checkbox"]'),
-    fl.locator('.ctp-checkbox-label'),
-    fl.getByRole('checkbox'),
-    fl.locator('label'),
-    fl.locator('#challenge-stage')
-  ];
-
-  for (const loc of candidates) {
-    try {
-      const first = loc.first();
-      if ((await first.count().catch(() => 0)) > 0) {
-        await first.scrollIntoViewIfNeeded().catch(() => {});
-        const box = await first.boundingBox().catch(() => null);
-        if (box && box.width > 0 && box.height > 0) {
-          const cx = Math.round(box.x + Math.min(14, box.width / 4));
-          const cy = Math.round(box.y + box.height / 2);
-          await page.mouse.move(cx - 30, cy - 15, { steps: 6 });
-          await sleep(100);
-          await page.mouse.move(cx, cy, { steps: 8 });
-          await sleep(150);
-          await page.mouse.down();
-          await sleep(80);
-          await page.mouse.up();
-          console.log(`[turnstile] native mouse click performed on element at cx=${cx} cy=${cy}`);
-          await first.click({ timeout: 2000, force: true }).catch(() => {});
-          return true;
-        } else {
-          await first.click({ timeout: 4000, force: true });
-          console.log('[turnstile] in-frame element click performed');
-          return true;
-        }
-      }
-    } catch (e) {
-      console.log(`[turnstile] in-frame click candidate failed: ${String(e.message).slice(0, 120)}`);
-    }
-  }
-
-  const widget = await getTurnstileWidget(page);
-  if (widget && widget.frameEl) {
-    await widget.frameEl.scrollIntoViewIfNeeded().catch(() => {});
-    await sleep(300);
-    const box = await widget.frameEl.boundingBox().catch(() => widget.box);
-    if (box) {
-      const cx = Math.round(box.x + 28);
-      const cy = Math.round(box.y + Math.min(32, box.height / 2));
-      await page.mouse.move(cx - 30, cy - 15, { steps: 6 });
-      await sleep(100);
-      await page.mouse.move(cx, cy, { steps: 8 });
-      await sleep(150);
-      await page.mouse.down();
-      await sleep(80);
-      await page.mouse.up();
-      console.log(`[turnstile] fallback widget coordinate click performed at cx=${cx} cy=${cy}`);
-      return true;
-    }
-  }
-
-  return false;
-}
-
-// 读挑战 iframe 内部文本
-async function challengeFrameText(page) {
-  for (const frame of page.frames()) {
-    if (frame.url().includes('challenges.cloudflare.com')) {
-      const t = await frame.evaluate(() => {
-        const extractText = (root) => {
-          if (!root) return '';
-          let str = '';
-          for (const node of root.childNodes) {
-            if (node.nodeType === Node.TEXT_NODE) str += ' ' + node.textContent;
-            if (node.nodeType === Node.ELEMENT_NODE) {
-              if (node.shadowRoot) str += ' ' + extractText(node.shadowRoot);
-              str += ' ' + extractText(node);
-            }
-          }
-          return str;
-        };
-        const res = extractText(document.body);
-        return res.replace(/\s+/g, ' ').trim().slice(0, 140);
-      }).catch(() => null);
-      if (t && t.length > 0) return t;
-    }
-  }
-  return null;
-}
-
-// Turnstile 求解核心
+// Turnstile 求解核心（黑盒等待 + 最多两次单次拟人点击）
 async function waitAndSolveTurnstile(page, attemptIndex) {
   lastTurnstileInvisible = false;
   console.log('[turnstile] waiting for verification (passive first)...');
   const startedAt = Date.now();
   const waitedSec = () => Math.round((Date.now() - startedAt) / 1000);
 
-  for (let i = 0; i < 23; i++) {
-    if (i % 5 === 0) await dismissAdModals(page);
-
+  // 先自然等待 18 秒，给 Turnstile 静默放行或渲染复选框留足时间
+  for (let i = 0; i < 9; i++) {
+    if (i === 0 || i === 4) await dismissAdModals(page);
     if (await checkTurnstilePassed(page)) {
       console.log(`[turnstile] passed passively (${waitedSec()}s)`);
       await takeScreenshot(page, `attempt${attemptIndex}-turnstile-passed`);
       return true;
     }
-    if (await checkTurnstileFailed(page)) break;
-    if (i % 4 === 0) console.log(`[turnstile] securing waited ${waitedSec()}s`);
+    if (i % 3 === 0) console.log(`[turnstile] securing waited ${waitedSec()}s`);
     await sleep(2000);
   }
 
-  const { rendered } = await checkChallengeRendered(page);
-  const frameText = await challengeFrameText(page);
-
-  if (rendered || frameText) {
-    console.log(`[turnstile] widget element confirmed (${JSON.stringify((frameText || 'rendered').slice(0, 60))}), clicking checkbox...`);
-    await dumpChallengeFrames(page, `a${attemptIndex}`);
-    for (let clickTry = 1; clickTry <= 2; clickTry++) {
-      const clicked = await tryInFrameClick(page);
-      if (!clicked) {
-        console.log(`[turnstile] click dispatch returned false (try ${clickTry})`);
-        break;
+  let widget = await getTurnstileWidget(page);
+  if (!widget) {
+    // 再多等 10 秒看是否延迟加载出 iframe
+    for (let i = 0; i < 5; i++) {
+      if (await checkTurnstilePassed(page)) {
+        console.log(`[turnstile] passed passively (${waitedSec()}s)`);
+        await takeScreenshot(page, `attempt${attemptIndex}-turnstile-passed`);
+        return true;
       }
+      widget = await getTurnstileWidget(page);
+      if (widget) break;
+      await sleep(2000);
+    }
+  }
+
+  if (widget) {
+    console.log('[turnstile] visible widget detected, clicking checkbox...');
+    for (let clickTry = 1; clickTry <= 2; clickTry++) {
+      const clicked = await clickTurnstileCheckboxOnce(page);
+      if (!clicked) break;
       for (let i = 0; i < 12; i++) {
+        await sleep(2000);
         if (await checkTurnstilePassed(page)) {
           console.log(`[turnstile] passed after click #${clickTry} (${waitedSec()}s)`);
           await takeScreenshot(page, `attempt${attemptIndex}-turnstile-passed`);
           return true;
         }
-        if (await checkTurnstileFailed(page)) break;
-        await sleep(2000);
       }
-      if (await checkTurnstileFailed(page)) break;
       if (clickTry < 2) {
         console.log('[turnstile] still pending after click #1, clearing overlays and retrying click #2...');
         await dismissAdModals(page);
@@ -976,18 +851,17 @@ async function waitAndSolveTurnstile(page, attemptIndex) {
     }
   } else {
     lastTurnstileInvisible = true;
-    console.log('[turnstile] challenge frame truly empty, clearing overlays and reloading once...');
+    console.log('[turnstile] widget frame not visible, clearing overlays and reloading once...');
     await dismissAdModals(page);
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-    await sleep(3500);
+    await sleep(4000);
     await dismissAdModals(page);
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 12; i++) {
       if (await checkTurnstilePassed(page)) {
         console.log(`[turnstile] passed after reload (${waitedSec()}s)`);
         await takeScreenshot(page, `attempt${attemptIndex}-turnstile-passed`);
         return true;
       }
-      if (await checkTurnstileFailed(page)) break;
       await sleep(2000);
     }
   }
@@ -1051,32 +925,29 @@ async function claimOnce(context, attemptIndex) {
   const page = await context.newPage();
   let api401Count = 0;
 
-  if (freshAuthJson) {
-    await page.addInitScript((token) => {
-      window.localStorage.setItem('auth', token);
-    }, freshAuthJson).catch(() => {});
-  }
-
   page.on('requestfailed', (req) => {
     const u = req.url();
-    if (JUNK_TRACKER_RE.test(u)) return;
-    console.log(`[net] requestfailed ${u.slice(0, 100)} ${req.failure()?.errorText || ''}`);
+    if (NOISY_LOG_RE.test(u)) return;
+    if (u.includes('axenthost.com') || u.includes('cloudflare.com')) {
+      console.log(`[net] requestfailed ${u.slice(0, 100)} ${req.failure()?.errorText || ''}`);
+    }
   });
-  page.on('response', (res) => {
+  page.on('response', async (res) => {
     const u = res.url();
-    if (res.status() === 401 && u.includes('api.axenthost.com')) api401Count++;
-    if (res.status() >= 400 && !JUNK_TRACKER_RE.test(u)) {
+    if (u.includes('api.axenthost.com')) {
+      if (res.status() === 401) api401Count++;
+      if (res.ok() && (u.includes('/users/me') || u.includes('/credits'))) {
+        const j = await res.json().catch(() => null);
+        const c = extractCreditsFromJson(j);
+        if (c !== null) latestKnownBalance = c;
+      }
+      if (res.status() >= 400) {
+        console.log(`[net] response ${res.status()} ${u.slice(0, 100)}`);
+      }
+    } else if (u.includes('challenges.cloudflare.com') && res.status() >= 400) {
       console.log(`[net] response ${res.status()} ${u.slice(0, 100)}`);
     }
   });
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') {
-      const txt = msg.text();
-      if (JUNK_TRACKER_RE.test(txt)) return;
-      console.log(`[console] ${txt.slice(0, 160)}`);
-    }
-  });
-  page.on('pageerror', (err) => console.log(`[pageerror] ${String(err.message).slice(0, 160)}`));
 
   try {
     await page.goto('https://app.axenthost.com/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
@@ -1085,17 +956,10 @@ async function claimOnce(context, attemptIndex) {
       await takeScreenshot(page, `attempt${attemptIndex}-session-expired`);
       return { ok: false, reason: 'session-expired-api-401' };
     }
-    await humanDwell(page, 7000);
+    await humanDwell(page, 6000);
     await ensureOnClaimPage(page);
     await sleep(2000);
     await dismissAdModals(page);
-
-    const diag = await page.evaluate(() => ({
-      turnstileApi: typeof window.turnstile,
-      widgetDivs: document.querySelectorAll('.cf-turnstile, [data-sitekey]').length,
-      iframes: Array.from(document.querySelectorAll('iframe')).map((f) => (f.getAttribute('src') || f.id || '').slice(0, 60)),
-    })).catch(() => null);
-    if (diag) console.log(`[diag] turnstileApi=${diag.turnstileApi} widgetDivs=${diag.widgetDivs} iframes=${JSON.stringify(diag.iframes)}`);
 
     let uiReady = await waitForClaimUi(page, 35, 'direct', () => api401Count);
     if (!uiReady && api401Count < 3) {
@@ -1166,7 +1030,7 @@ async function claimOnce(context, attemptIndex) {
       return { ok: true, reason: 'cooldown-or-already-claimed', cooldown: availability.refill || undefined, remaining: availability.remaining };
     }
 
-    // 执行验证码求解
+    // 执行黑盒验证码求解
     await waitAndSolveTurnstile(page, attemptIndex);
 
     // 等待按钮解锁
@@ -1190,7 +1054,7 @@ async function claimOnce(context, attemptIndex) {
     }
 
     const claim3Btn = page.locator('button:has-text("Claim 3 credits")').first();
-    await claim3Btn.click({ timeout: 8000, force: true });
+    await claim3Btn.click({ timeout: 8000 });
     console.log('[claim] successfully clicked Claim 3 credits button');
     await sleep(4000);
     await takeScreenshot(page, `attempt${attemptIndex}-after-click-claim3`);
@@ -1207,7 +1071,7 @@ async function claimOnce(context, attemptIndex) {
       await exportFreshState(context, page);
       return {
         ok: true,
-        balance: 'updated',
+        balance: latestKnownBalance ?? 'updated',
         remaining: remainingAfter,
         cooldown: afterRefill ? afterRefill[1] : undefined,
       };
@@ -1228,112 +1092,8 @@ async function claimOnce(context, attemptIndex) {
   }
 }
 
-async function launchBrowser() {
-  const launchOpts = {
-    headless: false,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--window-size=1920,1080',
-    ],
-  };
-
-  if (PROXY_SERVER) {
-    launchOpts.proxy = { server: PROXY_SERVER };
-    console.log('[proxy] using', PROXY_SERVER);
-  }
-
-  let browser;
-  let browserKind = 'chromium (bundled)';
-  try {
-    browser = await chromium.launch({ ...launchOpts, channel: 'chrome' });
-    browserKind = 'chrome (system)';
-  } catch (e) {
-    console.log('[browser] chrome channel failed, falling back to bundled chromium');
-    browser = await chromium.launch(launchOpts);
-  }
-  console.log(`[browser] launched with ${browserKind} (patchright)`);
-  return browser;
-}
-
-async function buildContext(browser, overrideAxentCookies = null) {
-  const geo = await detectEgressGeo();
-  const context = await browser.newContext({
-    viewport: { width: 1920, height: 1080 },
-    locale: 'en-US',
-    timezoneId: geo.timezone || 'America/New_York',
-  });
-
-  // 静默返回 204 拦截第三方广告追踪请求，节省代理并发且不产生控制台 ERR_FAILED 刷屏
-  await context.route('**/*', (route) => {
-    const url = route.request().url();
-    if (
-      url.includes('axenthost.com') ||
-      url.includes('cloudflare.com') ||
-      url.includes('discord.com')
-    ) {
-      return route.continue();
-    }
-    if (JUNK_TRACKER_RE.test(url)) {
-      return route.fulfill({ status: 204, body: '' });
-    }
-    return route.continue();
-  });
-
-  if (AXENT_LOCAL_STORAGE || freshAuthJson) {
-    try {
-      const storage = AXENT_LOCAL_STORAGE ? JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE)) : {};
-      if (freshAuthJson) storage.auth = freshAuthJson;
-      await context.addInitScript((items) => {
-        for (const [k, v] of Object.entries(items)) {
-          if (k === 'auth' && window.localStorage.getItem('auth')) continue;
-          window.localStorage.setItem(k, v);
-        }
-      }, storage);
-      console.log('[auth] localStorage injected successfully');
-    } catch (e) {
-      console.error('[auth] failed to parse AXENT_LOCAL_STORAGE:', e.message);
-    }
-  }
-
-  if (overrideAxentCookies && overrideAxentCookies.length > 0) {
-    await context.addCookies(overrideAxentCookies);
-    console.log(`[auth] injected ${overrideAxentCookies.length} fresh axent cookies`);
-  } else if (AXENT_COOKIES) {
-    try {
-      const parsed = JSON.parse(AXENT_COOKIES);
-      const cfCookieName = /^(cf_clearance|__cf_bm|__cflb|__cfruid|cf_chl_|cf_ob_|cf_use_ob)/;
-      const kept = parsed.filter((item) => {
-        const host = (item.domain || '').replace(/^\./, '').toLowerCase();
-        const isCfHost = host === 'cloudflare.com' || host.endsWith('.cloudflare.com');
-        return !isCfHost && !cfCookieName.test(item.name || '');
-      });
-      const dropped = parsed.length - kept.length;
-      if (dropped > 0) console.log(`[auth] dropped ${dropped} stored Cloudflare cookies at injection`);
-      const cookies = kept.map((item) => ({
-        name: item.name,
-        value: item.value,
-        domain: item.domain,
-        path: item.path || '/',
-        expires: item.expirationDate || item.expires || -1,
-        httpOnly: item.httpOnly || false,
-        secure: item.secure || false,
-        sameSite: ['Strict', 'Lax', 'None'].includes(item.sameSite) ? item.sameSite : 'Lax',
-      }));
-      await context.addCookies(cookies);
-      console.log('[auth] cookies injected successfully');
-    } catch (e) {
-      console.error('[auth] failed to parse AXENT_COOKIES:', e.message);
-    }
-  }
-  return context;
-}
-
 // 主程序入口
 (async () => {
-  let browser = await launchBrowser();
-  let context = await buildContext(browser);
-
   const cooldownToSeconds = (value) => {
     if (!value) return null;
     const parts = String(value).split(':').map(Number);
@@ -1346,10 +1106,12 @@ async function buildContext(browser, overrideAxentCookies = null) {
   let claimedCount = 0;
   let failures = 0;
   let waitedShortCooldown = false;
+  let freshAxentCookies = null;
 
   const discordConfigured = !!(DISCORD_COOKIES || DISCORD_LOCAL_STORAGE);
   let proactiveReloginFailedOnExpired = false;
 
+  // 若令牌即将过期或已过期，先用独立 profile 完成 Discord 换票，再启动主会话
   if (discordConfigured) {
     const exp = storedAuthExpiresAt();
     const msLeft = exp ? exp - Date.now() : 0;
@@ -1357,11 +1119,10 @@ async function buildContext(browser, overrideAxentCookies = null) {
     if (!exp || msLeft < 90 * 60 * 1000) {
       console.log('[relogin] token expired or <90min left — attempting Discord OAuth relogin before claiming');
       reloginTried = true;
-      const r = await reloginViaDiscord(browser);
+      const r = await reloginViaDiscord();
       console.log('[relogin] proactive relogin result:', JSON.stringify({ ok: r.ok, reason: r.reason, expiresAt: r.expiresAt, url: r.url }));
       if (r.ok) {
-        await context.close().catch(() => {});
-        context = await buildContext(browser, r.freshAxentCookies);
+        freshAxentCookies = r.freshAxentCookies;
       } else if (exp && exp <= Date.now()) {
         proactiveReloginFailedOnExpired = true;
         result = { ok: false, reason: `proactive-relogin-failed:${r.reason}` };
@@ -1371,108 +1132,115 @@ async function buildContext(browser, overrideAxentCookies = null) {
     }
   }
 
-  for (let attemptNo = 1; !proactiveReloginFailedOnExpired; attemptNo++) {
-    if (attemptNo > 1 && Date.now() - runStartedAt > 12 * 60 * 1000) {
-      console.log('[run] time budget (12min) exhausted before new attempt, stopping cleanly');
-      break;
-    }
-    console.log(`[run] attempt ${attemptNo}`);
-    result = await claimOnce(context, attemptNo);
-    console.log('[run] result:', JSON.stringify(result));
+  let mainSession = proactiveReloginFailedOnExpired ? null : await buildMainSession(freshAxentCookies);
 
-    if (result.reason === 'cooldown-or-already-claimed') {
-      const cooldownSec = cooldownToSeconds(result.cooldown);
-      if (claimedCount === 0 && !waitedShortCooldown && cooldownSec !== null && cooldownSec <= 12 * 60) {
-        waitedShortCooldown = true;
-        console.log(`[claim] short cooldown ${result.cooldown}, waiting ${cooldownSec + 15}s`);
-        await sleep((cooldownSec + 15) * 1000);
-        continue;
+  try {
+    for (let attemptNo = 1; !proactiveReloginFailedOnExpired; attemptNo++) {
+      if (attemptNo > 1 && Date.now() - runStartedAt > 12 * 60 * 1000) {
+        console.log('[run] time budget (12min) exhausted before new attempt, stopping cleanly');
+        break;
       }
-      break;
-    }
+      console.log(`[run] attempt ${attemptNo}`);
+      result = await claimOnce(mainSession.context, attemptNo);
+      console.log('[run] result:', JSON.stringify(result));
 
-    if (result.ok) {
-      claimedCount++;
-      console.log(`[claim] claimed this run: ${claimedCount}`);
-      if (claimedCount >= 5) break;
-
-      const pacingDelay = 9000 + Math.floor(Math.random() * 6000);
-      console.log(`[pacing] waiting ${(pacingDelay / 1000).toFixed(1)}s before next claim...`);
-      await sleep(pacingDelay);
-      continue;
-    }
-
-    failures++;
-
-    const isSessionDead = result.reason === 'session-expired-api-401' || result.reason === 'cookies-expired-or-not-logged-in';
-    if (isSessionDead) {
-      if (discordConfigured && !reloginTried) {
-        reloginTried = true;
-        console.log(`[relogin] session dead (${result.reason}) — triggering Discord OAuth relogin immediately`);
-        const r = await reloginViaDiscord(browser);
-        console.log('[relogin] mid-run relogin result:', JSON.stringify({ ok: r.ok, reason: r.reason, expiresAt: r.expiresAt, url: r.url }));
-        if (r.ok) {
-          await context.close().catch(() => {});
-          context = await buildContext(browser, r.freshAxentCookies);
-          failures = 0;
-          result = { ok: false, reason: 'relogin-ok-retry' };
-          await sleep(3000);
+      if (result.reason === 'cooldown-or-already-claimed') {
+        const cooldownSec = cooldownToSeconds(result.cooldown);
+        if (claimedCount === 0 && !waitedShortCooldown && cooldownSec !== null && cooldownSec <= 12 * 60) {
+          waitedShortCooldown = true;
+          console.log(`[claim] short cooldown ${result.cooldown}, waiting ${cooldownSec + 15}s`);
+          await sleep((cooldownSec + 15) * 1000);
           continue;
         }
+        break;
       }
-      console.log(`[run] stored session expired (${result.reason}); Discord relogin unavailable/failed — stopping`);
-      break;
+
+      if (result.ok) {
+        claimedCount++;
+        console.log(`[claim] claimed this run: ${claimedCount}`);
+        if (claimedCount >= 5) break;
+
+        const pacingDelay = 9000 + Math.floor(Math.random() * 6000);
+        console.log(`[pacing] waiting ${(pacingDelay / 1000).toFixed(1)}s before next claim...`);
+        await sleep(pacingDelay);
+        continue;
+      }
+
+      failures++;
+
+      const isSessionDead = result.reason === 'session-expired-api-401' || result.reason === 'cookies-expired-or-not-logged-in';
+      if (isSessionDead) {
+        if (discordConfigured && !reloginTried) {
+          reloginTried = true;
+          console.log(`[relogin] session dead (${result.reason}) — triggering Discord OAuth relogin immediately`);
+          await mainSession.close();
+          mainSession = null;
+          const r = await reloginViaDiscord();
+          console.log('[relogin] mid-run relogin result:', JSON.stringify({ ok: r.ok, reason: r.reason, expiresAt: r.expiresAt, url: r.url }));
+          if (r.ok) {
+            freshAxentCookies = r.freshAxentCookies;
+            mainSession = await buildMainSession(freshAxentCookies);
+            failures = 0;
+            result = { ok: false, reason: 'relogin-ok-retry' };
+            await sleep(3000);
+            continue;
+          }
+        }
+        console.log(`[run] stored session expired (${result.reason}); Discord relogin unavailable/failed — stopping`);
+        break;
+      }
+
+      if (result.invisibleChallenge) {
+        console.log('[run] invisible challenge on this attempt; treating as retryable verification failure');
+      }
+      if (Date.now() - runStartedAt > 12 * 60 * 1000) {
+        console.log('[run] time budget (12min) exhausted, stopping before job timeout');
+        break;
+      }
+      if (failures >= MAX_ATTEMPTS) break;
+
+      if ((result.reason === 'button-disabled-verification-failed' || result.reason === 'unknown-result') && freshAuthJson) {
+        console.log('[run] verification failed after relogin; keeping current session to protect the fresh token');
+        await sleep(7000);
+        continue;
+      }
+      if (result.reason === 'button-disabled-verification-failed' || result.reason === 'unknown-result') {
+        console.log('[run] verification failed, relaunching browser with a fresh profile...');
+        await mainSession.close();
+        await sleep(30000);
+        mainSession = await buildMainSession(freshAxentCookies);
+      } else {
+        await sleep(7000);
+      }
     }
 
-    if (result.invisibleChallenge) {
-      console.log('[run] invisible challenge on this attempt; treating as retryable verification failure');
-    }
-    if (Date.now() - runStartedAt > 12 * 60 * 1000) {
-      console.log('[run] time budget (12min) exhausted, stopping before job timeout');
-      break;
-    }
-    if (failures >= MAX_ATTEMPTS) break;
+    console.log(`[claim] total claimed this run: ${claimedCount}`);
 
-    if ((result.reason === 'button-disabled-verification-failed' || result.reason === 'unknown-result') && freshAuthJson) {
-      console.log('[run] verification failed after relogin; keeping current context to protect the fresh token');
-      await sleep(7000);
-      continue;
+    // 会话有效时在结束前读取当前最新积分余额
+    const sessionUnusable =
+      !mainSession ||
+      proactiveReloginFailedOnExpired ||
+      result.reason === 'session-expired-api-401' ||
+      result.reason === 'cookies-expired-or-not-logged-in';
+    if (!sessionUnusable) {
+      const finalBalance = await fetchFinalBalance(mainSession.context);
+      if (finalBalance !== null) {
+        result.balance = finalBalance;
+        console.log(`[balance] final account credits: ${finalBalance}`);
+      }
     }
-    if (result.reason === 'button-disabled-verification-failed' || result.reason === 'unknown-result') {
-      console.log('[run] verification failed, relaunching browser with a fresh session...');
-      await browser.close().catch(() => {});
-      await sleep(60000);
-      browser = await launchBrowser();
-      context = await buildContext(browser);
-    } else {
-      await sleep(7000);
+
+    if (mainSession && (result.ok || freshAuthJson)) {
+      await exportFreshState(mainSession.context, null).catch(() => {});
+    } else if (!freshAuthJson) {
+      console.log('[auth] run failed without fresh auth, aborting final secret export to prevent poisoning');
+      if (fs.existsSync('fresh-cookies.json')) fs.unlinkSync('fresh-cookies.json');
+      if (fs.existsSync('fresh-localstorage.json')) fs.unlinkSync('fresh-localstorage.json');
     }
+  } finally {
+    if (mainSession) await mainSession.close();
   }
 
-  console.log(`[claim] total claimed this run: ${claimedCount}`);
-
-  // 会话有效时在结束前读取当前最新积分余额
-  const sessionUnusable =
-    proactiveReloginFailedOnExpired ||
-    result.reason === 'session-expired-api-401' ||
-    result.reason === 'cookies-expired-or-not-logged-in';
-  if (!sessionUnusable) {
-    const finalBalance = await fetchFinalBalance(context);
-    if (finalBalance !== null) {
-      result.balance = finalBalance;
-      console.log(`[balance] final account credits: ${finalBalance}`);
-    }
-  }
-
-  if (result.ok || freshAuthJson) {
-    await exportFreshState(context, null).catch(() => {});
-  } else {
-    console.log('[auth] run failed without fresh auth, aborting final secret export to prevent poisoning');
-    if (fs.existsSync('fresh-cookies.json')) fs.unlinkSync('fresh-cookies.json');
-    if (fs.existsSync('fresh-localstorage.json')) fs.unlinkSync('fresh-localstorage.json');
-  }
-
-  await browser.close();
   console.log('FINAL:', JSON.stringify(result));
 
   if (!result.ok && result.reason !== 'cooldown-or-already-claimed') {
