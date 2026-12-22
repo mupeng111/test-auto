@@ -24,12 +24,9 @@ jobs:
         with:
           node-version: 20
 
-      - name: 安装项目依赖包
-        run: npm install
-
-      - name: 安装依赖
+      - name: 安装项目依赖及浏览器
         run: |
-          npm install patchright
+          npm install
           npx patchright install chromium
 
       - name: 配置并启动 sing-box 本地代理
