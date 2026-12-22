@@ -1,6 +1,12 @@
-{"dependencies":{
+{
+  "name": "axent-claim",
+  "version": "1.0.0",
+  "private": true,
   "type": "module",
+  "scripts": {
+    "claim": "node claim.mjs"
+  },
   "dependencies": {
     "patchright": "^1.52.0"
   }
-},"name":"axent-claim","private":true,"scripts":{"claim":"node claim.mjs"},"type":"module","version":"1.0.0"}
+}
