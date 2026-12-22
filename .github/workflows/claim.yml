@@ -27,8 +27,10 @@ jobs:
       - name: 安装项目依赖包
         run: npm install
 
-      - name: 安装 Playwright Chromium 浏览器及系统依赖
-        run: npx playwright install chromium --with-deps
+      - name: 安装依赖
+        run: |
+          npm install patchright
+          npx patchright install chromium
 
       - name: 配置并启动 sing-box 本地代理
         env:
