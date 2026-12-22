@@ -33,6 +33,9 @@ const CLAIM_URL = 'https://app.axenthost.com/claim';
 const MAX_ATTEMPTS = 2;
 let lastTurnstileInvisible = false;
 
+// 高频第三方广告 Cookie-Sync 追踪域名，拦截以保护代理连接与 Cloudflare 通道
+const JUNK_TRACKER_RE = /(sharethrough|taboola|pubmatic|rubiconproject|admanmedia|3lift|id5-sync|hadron\.ad\.gt|openx|sonobi|inmobi|intentiq|nexx360|ingage|yieldmo|dotomi|tapad|rlcdn|demdex|krushmedia|amazon-adsystem|criteo|adkernel|connectad|smartadserver|casalemedia|33across|sitescout|bidswitch|loopme|eskimi|marphezis|omnitagjs|addthis|truoptik|quantumdex|stickyadstv|syncingbridge|playdigo|cinarra|rundsp|mrpdata|e-planning|technoratimedia|nextmillmedia|vdo\.ai|4dex\.io|sparteo|pgammedia|pixfuture|r2b2|alkimi|drift-pixel|adex-rtb|lkqd|fiftyt|aroa\.io|deepintent|exelator|smaato|tappx|presage\.io|zemanta|cootlogix|servenobid|yellowblue|kueezrtb|lunamedia|adpone|lemmadigital|tpmn\.io|admatic\.de|connatix|pro-market|mgid|liadm|stackadapt|contextweb|ipredictive|nexverse|ladsp|overwolf|smilewanted|unrulymedia|bidr\.io|0cf\.io|rtbsystem|adentifi|logan\.ai|pubrise|taetee|a-mo\.net|a-mx\.com|lijit|optidigital|pbhid|a\.ad\.gt)/i;
+
 const SCREENSHOT_DIR = 'screenshots';
 if (!fs.existsSync(SCREENSHOT_DIR)) {
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
@@ -185,6 +188,30 @@ async function getTurnstileWidget(page) {
   return null;
 }
 
+// 从 auth JSON 字符串中提取 Bearer Token
+function extractTokenFromAuthJson(authStr) {
+  if (!authStr) return '';
+  try {
+    const a = JSON.parse(authStr);
+    const t = a?.token;
+    if (typeof t === 'string') return t;
+    return String(t?.token || t?.accessToken || a?.accessToken || '');
+  } catch {
+    return '';
+  }
+}
+
+// 从 API 响应对象中提取数字余额
+function extractCreditsFromJson(j) {
+  if (!j || typeof j !== 'object') return null;
+  const candidates = [j.credits, j.balance, j.coins, j.user?.credits, j.data?.credits, j.data?.balance];
+  for (const c of candidates) {
+    if (typeof c === 'number' && !Number.isNaN(c)) return c;
+    if (typeof c === 'string' && /^\d+(?:\.\d+)?$/.test(c.trim())) return Number(c.trim());
+  }
+  return null;
+}
+
 // 解析当前 secret 里 Axent 令牌的到期时刻与 token 字符串
 function storedAuthInfo() {
   try {
@@ -192,10 +219,10 @@ function storedAuthInfo() {
     const storage = JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE));
     const auth = storage.auth ? JSON.parse(storage.auth) : null;
     const exp = auth?.token?.expiresAt ? Date.parse(auth.token.expiresAt) : NaN;
-    const accessToken = auth?.token?.accessToken || auth?.token?.token || '';
+    const accessToken = extractTokenFromAuthJson(storage.auth || '');
     return {
       exp: Number.isNaN(exp) ? null : exp,
-      accessToken: String(accessToken),
+      accessToken,
     };
   } catch {
     return { exp: null, accessToken: '' };
@@ -204,6 +231,86 @@ function storedAuthInfo() {
 
 function storedAuthExpiresAt() {
   return storedAuthInfo().exp;
+}
+
+// 读取当前账号最新积分余额（优先走 /v5/users/me 接口，失败时降级打开 /credits 页提取）
+async function fetchFinalBalance(context) {
+  try {
+    let authStr = freshAuthJson || '';
+    if (!authStr) {
+      const state = await context.storageState().catch(() => null);
+      const origin = (state?.origins || []).find((o) => o.origin === 'https://app.axenthost.com');
+      authStr = origin?.localStorage?.find((i) => i.name === 'auth')?.value || '';
+    }
+    if (!authStr && AXENT_LOCAL_STORAGE) {
+      try {
+        const stored = JSON.parse(unpackSecretValue(AXENT_LOCAL_STORAGE));
+        authStr = stored.auth || '';
+      } catch {}
+    }
+
+    const token = extractTokenFromAuthJson(authStr);
+    if (token) {
+      const res = await context.request.get('https://api.axenthost.com/v5/users/me', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        timeout: 15000,
+      }).catch(() => null);
+      if (res && res.ok()) {
+        const json = await res.json().catch(() => null);
+        const credits = extractCreditsFromJson(json);
+        if (credits !== null) {
+          console.log(`[balance] current credits: ${credits} (via /v5/users/me)`);
+          return credits;
+        }
+      }
+    }
+
+    // 兜底：通过页面访问 /credits 监听接口或解析页面文本
+    const page = await context.newPage();
+    let apiCredits = null;
+    page.on('response', async (res) => {
+      if (res.url().includes('api.axenthost.com/v5/users/me') && res.ok()) {
+        const json = await res.json().catch(() => null);
+        const c = extractCreditsFromJson(json);
+        if (c !== null) apiCredits = c;
+      }
+    });
+    try {
+      if (freshAuthJson) {
+        await page.addInitScript((t) => {
+          window.localStorage.setItem('auth', t);
+        }, freshAuthJson).catch(() => {});
+      }
+      await page.goto('https://app.axenthost.com/credits', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+      for (let i = 0; i < 6; i++) {
+        if (apiCredits !== null) {
+          console.log(`[balance] current credits: ${apiCredits} (via page api)`);
+          return apiCredits;
+        }
+        await sleep(1500);
+      }
+      const domCredits = await page.evaluate(() => {
+        const raw = (document.body?.innerText || '')
+          .replace(/Claim\s+3\s+(?:free\s+)?credits/gi, '')
+          .replace(/\+3\s*credits/gi, '');
+        const m = raw.match(/(?:balance|your credits|credits?)[^\d]{0,20}(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*credits?\b/i);
+        const num = m ? (m[1] || m[2]) : null;
+        return num !== null ? Number(num) : null;
+      }).catch(() => null);
+      if (domCredits !== null && !Number.isNaN(domCredits)) {
+        console.log(`[balance] current credits: ${domCredits} (via page dom)`);
+        return domCredits;
+      }
+    } finally {
+      await page.close({ runBeforeUnload: false }).catch(() => {});
+    }
+  } catch (e) {
+    console.log(`[balance] failed to read balance: ${e.message}`);
+  }
+  return null;
 }
 
 // 提取清洗后的 Discord Token 字符串（兼容 JSON 格式与纯 Token 字符串）
@@ -433,7 +540,7 @@ async function reloginViaDiscord(browser) {
         try {
           const a = JSON.parse(authJson);
           const exp = a?.token?.expiresAt ? Date.parse(a.token.expiresAt) : 0;
-          const newToken = String(a?.token?.accessToken || a?.token?.token || '');
+          const newToken = extractTokenFromAuthJson(authJson);
           if (((newToken && newToken !== prevAccessToken) || (prevExp ? exp > prevExp + 60000 : true)) && exp - Date.now() > 3 * 3600 * 1000) {
             freshAuthJson = authJson;
             console.log(`[relogin] fresh token minted, expiresAt=${a.token.expiresAt}, user=${a?.user?.pseudo || a?.user?.email || '?'}`);
@@ -456,6 +563,7 @@ async function reloginViaDiscord(browser) {
   } catch (e) {
     return { ok: false, reason: 'relogin-exception', error: e.message };
   } finally {
+    discordVisited = false;
     await page.close().catch(() => {});
     await reloginContext.close().catch(() => {});
   }
@@ -733,7 +841,7 @@ async function checkChallengeRendered(page) {
   return { rendered: false, target: null };
 }
 
-// 帧内元素精准点击
+// 帧内元素精准点击（含兜底滚动可见与坐标重测）
 async function tryInFrameClick(page) {
   const fl = page.frameLocator('iframe[src*="challenges.cloudflare.com"]').first();
   const candidates = [
@@ -776,18 +884,23 @@ async function tryInFrameClick(page) {
   }
 
   const widget = await getTurnstileWidget(page);
-  if (widget && widget.box) {
-    const cx = Math.round(widget.box.x + 28);
-    const cy = Math.round(widget.box.y + Math.min(32, widget.box.height / 2));
-    await page.mouse.move(cx - 30, cy - 15, { steps: 6 });
-    await sleep(100);
-    await page.mouse.move(cx, cy, { steps: 8 });
-    await sleep(150);
-    await page.mouse.down();
-    await sleep(80);
-    await page.mouse.up();
-    console.log(`[turnstile] fallback widget coordinate click performed at cx=${cx} cy=${cy}`);
-    return true;
+  if (widget && widget.frameEl) {
+    await widget.frameEl.scrollIntoViewIfNeeded().catch(() => {});
+    await sleep(300);
+    const box = await widget.frameEl.boundingBox().catch(() => widget.box);
+    if (box) {
+      const cx = Math.round(box.x + 28);
+      const cy = Math.round(box.y + Math.min(32, box.height / 2));
+      await page.mouse.move(cx - 30, cy - 15, { steps: 6 });
+      await sleep(100);
+      await page.mouse.move(cx, cy, { steps: 8 });
+      await sleep(150);
+      await page.mouse.down();
+      await sleep(80);
+      await page.mouse.up();
+      console.log(`[turnstile] fallback widget coordinate click performed at cx=${cx} cy=${cy}`);
+      return true;
+    }
   }
 
   return false;
@@ -845,19 +958,26 @@ async function waitAndSolveTurnstile(page, attemptIndex) {
   if (rendered || frameText) {
     console.log(`[turnstile] widget element confirmed (${JSON.stringify((frameText || 'rendered').slice(0, 60))}), clicking checkbox...`);
     await dumpChallengeFrames(page, `a${attemptIndex}`);
-    const clicked = await tryInFrameClick(page);
-    if (clicked) {
-      for (let i = 0; i < 20; i++) {
+    for (let clickTry = 1; clickTry <= 2; clickTry++) {
+      const clicked = await tryInFrameClick(page);
+      if (!clicked) {
+        console.log(`[turnstile] click dispatch returned false (try ${clickTry})`);
+        break;
+      }
+      for (let i = 0; i < 12; i++) {
         if (await checkTurnstilePassed(page)) {
-          console.log(`[turnstile] passed after click (${waitedSec()}s)`);
+          console.log(`[turnstile] passed after click #${clickTry} (${waitedSec()}s)`);
           await takeScreenshot(page, `attempt${attemptIndex}-turnstile-passed`);
           return true;
         }
         if (await checkTurnstileFailed(page)) break;
         await sleep(2000);
       }
-    } else {
-      console.log('[turnstile] click dispatch returned false');
+      if (await checkTurnstileFailed(page)) break;
+      if (clickTry < 2) {
+        console.log('[turnstile] still pending after click #1, clearing overlays and retrying click #2...');
+        await dismissAdModals(page);
+      }
     }
   } else {
     lastTurnstileInvisible = true;
@@ -944,16 +1064,22 @@ async function claimOnce(context, attemptIndex) {
 
   page.on('requestfailed', (req) => {
     const u = req.url();
+    if (JUNK_TRACKER_RE.test(u)) return;
     console.log(`[net] requestfailed ${u.slice(0, 100)} ${req.failure()?.errorText || ''}`);
   });
   page.on('response', (res) => {
-    if (res.status() === 401 && res.url().includes('api.axenthost.com')) api401Count++;
-    if (res.status() >= 400) {
-      console.log(`[net] response ${res.status()} ${res.url().slice(0, 100)}`);
+    const u = res.url();
+    if (res.status() === 401 && u.includes('api.axenthost.com')) api401Count++;
+    if (res.status() >= 400 && !JUNK_TRACKER_RE.test(u)) {
+      console.log(`[net] response ${res.status()} ${u.slice(0, 100)}`);
     }
   });
   page.on('console', (msg) => {
-    if (msg.type() === 'error') console.log(`[console] ${msg.text().slice(0, 160)}`);
+    if (msg.type() === 'error') {
+      const txt = msg.text();
+      if (JUNK_TRACKER_RE.test(txt)) return;
+      console.log(`[console] ${txt.slice(0, 160)}`);
+    }
   });
   page.on('pageerror', (err) => console.log(`[pageerror] ${String(err.message).slice(0, 160)}`));
 
@@ -1083,11 +1209,10 @@ async function claimOnce(context, attemptIndex) {
 
     const claimedOnce = (remainingAfter !== null && availability.remaining !== null && remainingAfter < availability.remaining) || /success|\+3/i.test(resultText);
     if (claimedOnce || (availability.remaining === null && !!afterRefill)) {
-      const bal = resultText.match(/(\d+)\s*credits?/i);
       await exportFreshState(context, page);
       return {
         ok: true,
-        balance: bal ? bal[1] : 'updated',
+        balance: 'updated',
         remaining: remainingAfter,
         cooldown: afterRefill ? afterRefill[1] : undefined,
       };
@@ -1149,6 +1274,22 @@ async function buildContext(browser, overrideAxentCookies = null) {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   });
   console.log('[browser] fingerprint init script added');
+
+  // 拦截海量第三方广告 Cookie-Sync 追踪请求，防止挤爆代理并发导致 Cloudflare 验证断连
+  await context.route('**/*', (route) => {
+    const url = route.request().url();
+    if (
+      url.includes('axenthost.com') ||
+      url.includes('cloudflare.com') ||
+      url.includes('discord.com')
+    ) {
+      return route.continue();
+    }
+    if (JUNK_TRACKER_RE.test(url)) {
+      return route.abort();
+    }
+    return route.continue();
+  });
 
   if (AXENT_LOCAL_STORAGE || freshAuthJson) {
     try {
@@ -1320,6 +1461,19 @@ async function buildContext(browser, overrideAxentCookies = null) {
   }
 
   console.log(`[claim] total claimed this run: ${claimedCount}`);
+
+  // 会话有效时在结束前读取当前最新积分余额
+  const sessionUnusable =
+    proactiveReloginFailedOnExpired ||
+    result.reason === 'session-expired-api-401' ||
+    result.reason === 'cookies-expired-or-not-logged-in';
+  if (!sessionUnusable) {
+    const finalBalance = await fetchFinalBalance(context);
+    if (finalBalance !== null) {
+      result.balance = finalBalance;
+      console.log(`[balance] final account credits: ${finalBalance}`);
+    }
+  }
 
   if (result.ok || freshAuthJson) {
     await exportFreshState(context, null).catch(() => {});
