@@ -107,7 +107,7 @@ jobs:
           if ! command -v xvfb-run >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y xvfb
           fi
-          xvfb-run -a node claim.mjs
+          xvfb-run -a -s "-screen 0 1920x1080x24" node claim.mjs
 
       - name: 自动持久化回写最新的登录凭据
         if: always()
