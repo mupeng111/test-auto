@@ -439,7 +439,7 @@ async function exportDiscordState(context) {
   return false;
 }
 
-// 走 Discord OAuth 换新 24h 令牌（使用完全隔离的新 persistent context）
+// 走 Discord OAuth 换新 24h 令牌（含白屏自动刷新与主文档/资源失败诊断）
 async function reloginViaDiscord() {
   const { exp: prevExp, accessToken: prevAccessToken } = storedAuthInfo();
   const reloginSession = await createStealthSession('relogin');
@@ -482,15 +482,30 @@ async function reloginViaDiscord() {
   page.on('response', async (res) => {
     const u = res.url();
     const status = res.status();
+    const isAuthDoc = u.includes('discord.com/oauth2/authorize');
     const isAuthApi = u.includes('api.axenthost.com/') || u.includes('discord.com/api/v9/oauth2/authorize');
-    if (isAuthApi) {
+    if (isAuthDoc) {
+      const ct = res.headers()['content-type'] || '';
+      console.log(`[relogin:doc] ${status} ${u.slice(0, 90)} ct=${ct}`);
+    } else if (isAuthApi) {
       const loc = res.headers()['location'] || '';
       const body = status >= 300 && status < 400 ? '' : (await res.text().catch(() => '')).slice(0, 220);
       console.log(`[relogin:http] ${status} ${u.slice(0, 100)} ${loc ? '-> ' + loc.slice(0, 100) : ''} ${body}`);
-    } else if (u.includes('discord.com/api/') && status >= 400) {
-      const body = await res.text().catch(() => '');
-      console.log(`[relogin:api] ${status} ${u.slice(0, 90)} ${body.slice(0, 140)}`);
+    } else if ((u.includes('discord.com') || u.includes('discordapp.com')) && status >= 400) {
+      const body = (await res.text().catch(() => '')).slice(0, 140);
+      console.log(`[relogin:api] ${status} ${u.slice(0, 100)} ${body}`);
     }
+  });
+
+  page.on('requestfailed', (req) => {
+    const u = req.url();
+    if (u.includes('discord.com') || u.includes('discordapp.com') || u.includes('cloudflare.com') || u.includes('axenthost.com')) {
+      console.log(`[relogin:fail] ${u.slice(0, 100)} ${req.failure()?.errorText || ''}`);
+    }
+  });
+
+  page.on('pageerror', (err) => {
+    console.log(`[relogin:pageerror] ${String(err.message).slice(0, 160)}`);
   });
 
   try {
@@ -519,6 +534,7 @@ async function reloginViaDiscord() {
     if (page.url().includes('discord.com')) {
       discordVisited = true;
       let oauthPostFired = false;
+      let blankReloads = 0;
       page.on('request', (req) => {
         if (req.url().includes('discord.com/api/v9/oauth2/authorize') && req.method() === 'POST') {
           oauthPostFired = true;
@@ -526,18 +542,28 @@ async function reloginViaDiscord() {
       });
 
       let approved = false;
-      for (let i = 0; i < 18; i++) {
+      for (let i = 0; i < 20; i++) {
         await sleep(2000);
         if (!page.url().includes('discord.com')) {
           approved = true;
           break;
         }
+
         const hasLoginForm = (await page.locator('input[name="email"], input[type="email"], input[type="password"]').count().catch(() => 0)) > 0;
         if (hasLoginForm) {
           await takeScreenshot(page, 'relogin-discord-session-dead');
           return { ok: false, reason: 'discord-session-expired' };
         }
         if (oauthPostFired) continue;
+
+        const textLen = await page.evaluate(() => (document.body?.innerText || '').trim().length).catch(() => 0);
+        // 连续白屏时主动刷新重拉页面（最多 2 次）
+        if (textLen === 0 && (i === 4 || i === 10) && blankReloads < 2) {
+          blankReloads++;
+          console.log(`[relogin] discord page still blank after ${(i + 1) * 2}s, reloading (#${blankReloads})...`);
+          await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+          continue;
+        }
 
         await page.evaluate(() => {
           document.querySelectorAll('[class*="scroller"], [class*="content"], main, div').forEach((el) => {
@@ -565,6 +591,13 @@ async function reloginViaDiscord() {
       }
 
       if (!approved && page.url().includes('discord.com')) {
+        const diag = await page.evaluate(() => ({
+          title: document.title,
+          readyState: document.readyState,
+          htmlLen: (document.documentElement?.innerHTML || '').length,
+          text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200),
+        })).catch(() => ({}));
+        console.log(`[relogin] stuck on discord page: ${JSON.stringify(diag)}`);
         await takeScreenshot(page, 'relogin-no-authorize-button');
         return { ok: false, reason: 'authorize-button-not-found', url: page.url() };
       }
