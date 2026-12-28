@@ -216,23 +216,27 @@ function parseProxy(link) {
   }
 
   // 6. ANYTLS
-  if (protocol === 'anytls') {
-    const url = new URL(link);
-    const params = Object.fromEntries(url.searchParams);
-    const outbound = {
-      type: 'anytls',
-      tag: 'proxy',
-      server: url.hostname,
-      server_port: parseInt(url.port || '443', 10),
-      password: url.username,
-      tls: {
-        enabled: true,
-        server_name: params.sni || url.hostname,
-        insecure: params.insecure === '1' || params.allowInsecure === '1',
-      },
-    };
-    return outbound;
+if (protocol === 'anytls') {
+  const url = new URL(link);
+  const params = Object.fromEntries(url.searchParams);
+  const isTrue = (v) => v === '1' || String(v).toLowerCase() === 'true';
+  const outbound = {
+    type: 'anytls',
+    tag: 'proxy',
+    server: url.hostname,
+    server_port: parseInt(url.port || '443', 10),
+    password: decodeURIComponent(url.username || ''),
+    tls: {
+      enabled: true,
+      server_name: params.sni || url.hostname,
+      insecure: isTrue(params.insecure) || isTrue(params.allowInsecure) || isTrue(params['skip-cert-verify']),
+    },
+  };
+  if (params.fp) {
+    outbound.tls.utls = { enabled: true, fingerprint: params.fp };
   }
+  return outbound;
+}
 
   throw new Error(`Unsupported protocol: ${protocol}`);
 }
