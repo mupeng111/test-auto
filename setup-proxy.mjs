@@ -1,10 +1,49 @@
-import fs from 'fs';
-
 const rawUrl = (process.env.PROXY_URL || '').trim();
 
 if (!rawUrl) {
   console.error('[proxy-setup] PROXY_URL is empty');
   process.exit(1);
+}
+
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// 统一构造 WebSocket 传输配置：补充浏览器 UA，并拆分 ?ed= Early Data 参数
+function buildWsTransport(rawPath, host) {
+  let wsPath = rawPath || '/';
+  let earlyData = 0;
+  const qIdx = wsPath.indexOf('?');
+  if (qIdx >= 0) {
+    const qs = new URLSearchParams(wsPath.slice(qIdx + 1));
+    if (qs.get('ed')) {
+      earlyData = parseInt(qs.get('ed'), 10) || 0;
+      qs.delete('ed');
+    }
+    const rest = qs.toString();
+    wsPath = (wsPath.slice(0, qIdx) || '/') + (rest ? `?${rest}` : '');
+  }
+
+  const headers = { 'User-Agent': DEFAULT_UA };
+  if (host) headers.Host = host;
+
+  const transport = {
+    type: 'ws',
+    path: wsPath,
+    headers,
+  };
+  if (earlyData > 0) {
+    transport.max_early_data = earlyData;
+    transport.early_data_header_name = 'Sec-WebSocket-Protocol';
+  }
+  return transport;
+}
+
+function parseAlpn(alpnParam, isWs) {
+  if (alpnParam) {
+    const list = alpnParam.split(',').map((s) => s.trim()).filter(Boolean);
+    if (list.length > 0) return list;
+  }
+  return isWs ? ['http/1.1'] : undefined;
 }
 
 function parseProxy(link) {
@@ -14,11 +53,12 @@ function parseProxy(link) {
   if (protocol === 'vless') {
     const url = new URL(link);
     const params = Object.fromEntries(url.searchParams);
+    const isWs = params.type === 'ws';
     const outbound = {
       type: 'vless',
       tag: 'proxy',
       server: url.hostname,
-      server_port: parseInt(url.port, 10),
+      server_port: parseInt(url.port || (params.security ? '443' : '80'), 10),
       uuid: url.username,
       flow: params.flow || undefined,
     };
@@ -32,23 +72,26 @@ function parseProxy(link) {
           public_key: params.pbk || '',
           short_id: params.sid || '',
         },
+        utls: {
+          enabled: true,
+          fingerprint: params.fp || 'chrome',
+        },
       };
-      if (params.fp) outbound.tls.utls = { enabled: true, fingerprint: params.fp };
     } else if (params.security === 'tls') {
       outbound.tls = {
         enabled: true,
         server_name: params.sni || params.host || url.hostname,
         insecure: params.allowInsecure === '1',
+        alpn: parseAlpn(params.alpn, isWs),
+        utls: {
+          enabled: true,
+          fingerprint: params.fp || 'chrome',
+        },
       };
-      if (params.fp) outbound.tls.utls = { enabled: true, fingerprint: params.fp };
     }
 
-    if (params.type === 'ws') {
-      outbound.transport = {
-        type: 'ws',
-        path: params.path || '/',
-        headers: params.host ? { Host: params.host } : undefined,
-      };
+    if (isWs) {
+      outbound.transport = buildWsTransport(params.path, params.host || params.sni || url.hostname);
     } else if (params.type === 'grpc') {
       outbound.transport = {
         type: 'grpc',
@@ -63,6 +106,7 @@ function parseProxy(link) {
     const b64 = link.replace('vmess://', '');
     const jsonStr = Buffer.from(b64, 'base64').toString('utf-8');
     const v = JSON.parse(jsonStr);
+    const isWs = v.net === 'ws';
 
     const outbound = {
       type: 'vmess',
@@ -78,29 +122,16 @@ function parseProxy(link) {
       outbound.tls = {
         enabled: true,
         server_name: v.sni || v.host || v.add,
+        alpn: parseAlpn(v.alpn, isWs),
+        utls: {
+          enabled: true,
+          fingerprint: v.fp || 'chrome',
+        },
       };
     }
 
-    if (v.net === 'ws') {
-      // 路径里的 ?ed=N 是 WebSocket Early Data 参数，必须拆出来单独配置：
-      // 原样塞进 path 会让请求路径对不上服务端注册路径，返回 404。
-      let wsPath = v.path || '/';
-      let earlyData = 0;
-      const qIdx = wsPath.indexOf('?');
-      if (qIdx >= 0) {
-        const qs = new URLSearchParams(wsPath.slice(qIdx + 1));
-        if (qs.get('ed')) earlyData = parseInt(qs.get('ed'), 10) || 0;
-        wsPath = wsPath.slice(0, qIdx) || '/';
-      }
-      outbound.transport = {
-        type: 'ws',
-        path: wsPath,
-        headers: v.host ? { Host: v.host } : undefined,
-      };
-      if (earlyData > 0) {
-        outbound.transport.max_early_data = earlyData;
-        outbound.transport.early_data_header_name = 'Sec-WebSocket-Protocol';
-      }
+    if (isWs) {
+      outbound.transport = buildWsTransport(v.path, v.host || v.sni || v.add);
     }
     return outbound;
   }
@@ -135,24 +166,26 @@ function parseProxy(link) {
   if (protocol === 'trojan') {
     const url = new URL(link);
     const params = Object.fromEntries(url.searchParams);
+    const isWs = params.type === 'ws';
     const outbound = {
       type: 'trojan',
       tag: 'proxy',
       server: url.hostname,
-      server_port: parseInt(url.port, 10),
+      server_port: parseInt(url.port || '443', 10),
       password: url.username,
       tls: {
         enabled: true,
-        server_name: params.sni || url.hostname,
+        server_name: params.sni || params.host || url.hostname,
         insecure: params.allowInsecure === '1',
+        alpn: parseAlpn(params.alpn, isWs),
+        utls: {
+          enabled: true,
+          fingerprint: params.fp || 'chrome',
+        },
       },
     };
-    if (params.type === 'ws') {
-      outbound.transport = {
-        type: 'ws',
-        path: params.path || '/',
-        headers: params.host ? { Host: params.host } : undefined,
-      };
+    if (isWs) {
+      outbound.transport = buildWsTransport(params.path, params.host || params.sni || url.hostname);
     }
     return outbound;
   }
@@ -190,7 +223,7 @@ function parseProxy(link) {
       type: 'anytls',
       tag: 'proxy',
       server: url.hostname,
-      server_port: parseInt(url.port, 10),
+      server_port: parseInt(url.port || '443', 10),
       password: url.username,
       tls: {
         enabled: true,
