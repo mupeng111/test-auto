@@ -41,6 +41,12 @@ let lastTurnstileInvisible = false;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randInt = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 
+function runXdotool(args) {
+  return new Promise((resolve, reject) => {
+    execFile('xdotool', args, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
+}
+
 // 探测出口 IP 真实时区（通过 OS 环境变量 TZ 传入，避免 CDP 时区覆写）
 let egressGeoCache = null;
 async function detectEgressGeo() {
@@ -65,7 +71,7 @@ async function detectEgressGeo() {
   return egressGeoCache;
 }
 
-// 仅在异常/超时场景调用，减少冗余制品
+// 仅在异常/超时场景保存排错截图
 async function takeScreenshot(page, name) {
   try {
     const filePath = path.join(SCREENSHOT_DIR, `${Date.now()}-${name}.png`);
@@ -495,13 +501,60 @@ async function reloginViaDiscord() {
   }
 }
 
-// 仅在父页面定位 Turnstile 外框与检查放行状态（黑盒操作，绝不注入 iframe）
-async function getTurnstileWidget(page) {
+// 三层兜底定位 Turnstile 外框（兼容闭合 Shadow DOM，且绝不向 Cloudflare iframe 注入代码）
+async function getTurnstileWidget(page, scrollIntoView = false) {
+  // 1) 主文档可见 iframe
   const iframes = await page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]').all().catch(() => []);
   for (const iframe of iframes) {
+    if (scrollIntoView) await iframe.scrollIntoViewIfNeeded().catch(() => {});
     const box = await iframe.boundingBox().catch(() => null);
     if (box && box.width >= 150 && box.width <= 450 && box.height >= 40 && box.height <= 140) {
-      return { frameEl: iframe, box };
+      return { frameEl: iframe, box, source: 'iframe' };
+    }
+  }
+
+  // 2) 闭合 Shadow DOM 兜底：通过隐藏 input 向上查找或直接查宿主容器坐标
+  const hostBox = await page.evaluate((doScroll) => {
+    const matchBox = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 150 && r.width <= 450 && r.height >= 40 && r.height <= 140) {
+        if (doScroll) {
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          const r2 = el.getBoundingClientRect();
+          return { x: r2.x, y: r2.y, width: r2.width, height: r2.height };
+        }
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
+      return null;
+    };
+
+    const inp = document.querySelector('input[name="cf-turnstile-response"], input[name*="turnstile-response"]');
+    let el = inp ? inp.parentElement : null;
+    while (el && el !== document.body) {
+      const b = matchBox(el);
+      if (b) return b;
+      el = el.parentElement;
+    }
+
+    for (const node of document.querySelectorAll('.cf-turnstile, [data-sitekey]')) {
+      const b = matchBox(node);
+      if (b) return b;
+    }
+    return null;
+  }, scrollIntoView).catch(() => null);
+  if (hostBox) return { frameEl: null, box: hostBox, source: 'host-dom' };
+
+  // 3) frames 列表兜底读取 frameElement 外框
+  for (const frame of page.frames()) {
+    if (frame.url().includes('challenges.cloudflare.com')) {
+      const el = await frame.frameElement().catch(() => null);
+      if (!el) continue;
+      if (scrollIntoView) await el.scrollIntoViewIfNeeded().catch(() => {});
+      const box = await el.boundingBox().catch(() => null);
+      if (box && box.width >= 150 && box.width <= 450 && box.height >= 40 && box.height <= 140) {
+        return { frameEl: el, box, source: 'frames' };
+      }
     }
   }
   return null;
@@ -531,33 +584,57 @@ async function checkTurnstilePassed(page) {
   }
 }
 
+// 优先通过 X11 系统级 xdotool 发送真实鼠标点击（失败时平滑降级到 page.mouse）
 async function clickTurnstileCheckboxOnce(page) {
-  const widget = await getTurnstileWidget(page);
-  if (!widget || !widget.frameEl) return false;
+  await page.bringToFront().catch(() => {});
+  const widget = await getTurnstileWidget(page, true);
+  if (!widget || !widget.box) return false;
+  await sleep(350);
 
-  await widget.frameEl.scrollIntoViewIfNeeded().catch(() => {});
-  await sleep(400);
-  const box = await widget.frameEl.boundingBox().catch(() => widget.box);
+  let box = widget.box;
+  if (widget.frameEl) {
+    box = (await widget.frameEl.boundingBox().catch(() => null)) || box;
+  }
   if (!box || box.width < 150 || box.height < 40) return false;
+
+  const winOffset = await page.evaluate(() => ({
+    x: window.screenX + Math.max(0, Math.round((window.outerWidth - window.innerWidth) / 2)),
+    y: window.screenY + Math.max(0, window.outerHeight - window.innerHeight),
+  })).catch(() => ({ x: 0, y: 88 }));
 
   const cx = Math.round(box.x + 28 + randInt(-3, 3));
   const cy = Math.round(box.y + box.height / 2 + randInt(-3, 3));
-  const startX = Math.max(10, cx - randInt(120, 240));
-  const startY = Math.max(10, cy - randInt(40, 110));
+  const sx = winOffset.x + cx;
+  const sy = winOffset.y + cy;
+  const startX = Math.max(20, sx - randInt(140, 260));
+  const startY = Math.max(20, sy - randInt(50, 120));
 
-  await page.mouse.move(startX, startY, { steps: 8 });
-  await sleep(randInt(120, 220));
-  await page.mouse.move(cx + randInt(-6, 6), cy + randInt(-4, 4), { steps: 12 });
-  await sleep(randInt(80, 150));
-  await page.mouse.move(cx, cy, { steps: 5 });
-  await sleep(randInt(140, 240));
-  await page.mouse.down();
-  await sleep(randInt(65, 115));
-  await page.mouse.up();
-  return true;
+  try {
+    await runXdotool(['mousemove', '--sync', String(startX), String(startY)]);
+    await sleep(randInt(110, 200));
+    await runXdotool(['mousemove', '--sync', String(Math.round((startX + sx) / 2)), String(Math.round((startY + sy) / 2))]);
+    await sleep(randInt(90, 160));
+    await runXdotool(['mousemove', '--sync', String(sx), String(sy)]);
+    await sleep(randInt(140, 250));
+    await runXdotool(['mousedown', '1']);
+    await sleep(randInt(70, 120));
+    await runXdotool(['mouseup', '1']);
+    console.log(`[turnstile] xdotool click (${widget.source}) screen=(${sx},${sy}) vp=(${cx},${cy})`);
+    return true;
+  } catch (e) {
+    console.log(`[turnstile] xdotool unavailable (${e.message}), using page.mouse`);
+    await page.mouse.move(Math.max(10, cx - randInt(120, 220)), Math.max(10, cy - randInt(40, 100)), { steps: 8 });
+    await sleep(randInt(120, 200));
+    await page.mouse.move(cx, cy, { steps: 10 });
+    await sleep(randInt(140, 240));
+    await page.mouse.down();
+    await sleep(randInt(65, 115));
+    await page.mouse.up();
+    return true;
+  }
 }
 
-// 黑盒等待 Turnstile 放行（保留被动等待 + 最多两次单次点击 + 隐形重刷）
+// 黑盒等待 Turnstile 放行（被动等待 -> 找框 -> 未找到则重载再找 -> 最多两次系统级点击）
 async function waitAndSolveTurnstile(page, attemptIndex) {
   lastTurnstileInvisible = false;
   const startedAt = Date.now();
@@ -585,6 +662,24 @@ async function waitAndSolveTurnstile(page, attemptIndex) {
     }
   }
 
+  // 若首次未扫到验证框，刷新一次并继续同时等待放行或检测新渲染出的验证框
+  if (!widget) {
+    console.log('[turnstile] widget not found yet, reloading once...');
+    await dismissAdModals(page);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    await sleep(3500);
+    await dismissAdModals(page);
+    for (let i = 0; i < 7; i++) {
+      if (await checkTurnstilePassed(page)) {
+        console.log(`[turnstile] passed after reload (${waitedSec()}s)`);
+        return true;
+      }
+      widget = await getTurnstileWidget(page);
+      if (widget) break;
+      await sleep(2000);
+    }
+  }
+
   if (widget) {
     for (let clickTry = 1; clickTry <= 2; clickTry++) {
       const clicked = await clickTurnstileCheckboxOnce(page);
@@ -600,20 +695,9 @@ async function waitAndSolveTurnstile(page, attemptIndex) {
     }
   } else {
     lastTurnstileInvisible = true;
-    await dismissAdModals(page);
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-    await sleep(4000);
-    await dismissAdModals(page);
-    for (let i = 0; i < 12; i++) {
-      if (await checkTurnstilePassed(page)) {
-        console.log(`[turnstile] passed after reload (${waitedSec()}s)`);
-        return true;
-      }
-      await sleep(2000);
-    }
   }
 
-  console.log(`[turnstile] timeout after ${waitedSec()}s`);
+  console.log(`[turnstile] timeout after ${waitedSec()}s (invisible=${lastTurnstileInvisible})`);
   await takeScreenshot(page, `attempt${attemptIndex}-turnstile-timeout`);
   return false;
 }
@@ -647,21 +731,18 @@ async function waitClaimUiReady(page, timeoutSec, get401Count) {
 }
 
 async function openClaimPage(page, get401Count) {
-  // 1) 直达 /claim
   await page.goto(CLAIM_URL, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
   await sleep(2500);
   await dismissAdModals(page);
   if (await waitClaimUiReady(page, 30, get401Count)) return true;
   if (get401Count() >= 3) return false;
 
-  // 2) 重载兜底一次
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
   await sleep(2500);
   await dismissAdModals(page);
   if (await waitClaimUiReady(page, 25, get401Count)) return true;
   if (get401Count() >= 3) return false;
 
-  // 3) 经由 /servers -> Credits -> Claim SPA 导航兜底
   await page.goto('https://app.axenthost.com/servers', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
   await sleep(3500);
   await dismissAdModals(page);
@@ -680,13 +761,13 @@ async function openClaimPage(page, get401Count) {
   return await waitClaimUiReady(page, 35, get401Count);
 }
 
-// 创建带核心监听器的复用标签页（只监听一次，屏蔽全部第三方广告噪音）
+// 创建带核心监听器的复用标签页（屏蔽第三方广告噪音，过滤 brunhild IPv6 探针干扰）
 async function createClaimPage(context, netState) {
   const page = await context.newPage();
   page.on('requestfailed', (req) => {
     const u = req.url();
     const err = req.failure()?.errorText || '';
-    if (err.includes('ERR_ABORTED')) return;
+    if (err.includes('ERR_ABORTED') || u.includes('brunhild.challenges.cloudflare.com')) return;
     if (u.includes('api.axenthost.com') || u.includes('challenges.cloudflare.com')) {
       console.log(`[net] fail ${u.slice(0, 90)} ${err}`);
     }
@@ -697,7 +778,7 @@ async function createClaimPage(context, netState) {
       if (res.status() === 401) {
         netState.api401Count++;
         if (netState.api401Count <= 3) console.log(`[net] 401 ${u.slice(0, 90)}`);
-      } else if (res.ok() && (u.includes('/users/me') || u.includes('/credits'))) {
+      } else if (res.ok() && (u.includes('/user') || u.includes('/me') || u.includes('/credit') || u.includes('/claim'))) {
         const j = await res.json().catch(() => null);
         const c = extractCreditsFromJson(j);
         if (c !== null) latestKnownBalance = c;
@@ -709,37 +790,30 @@ async function createClaimPage(context, netState) {
   return page;
 }
 
-// 读取最新余额（优先使用浏览器内同源 fetch 查 /v5/users/me，兜底使用已捕获余额）
-async function fetchFinalBalance(context, existingPage) {
-  const page = existingPage && !existingPage.isClosed() ? existingPage : await context.newPage();
-  const openedTemp = page !== existingPage;
-  try {
-    if (openedTemp || !page.url().includes('app.axenthost.com')) {
-      await page.goto(CLAIM_URL, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
-    }
-    const credits = await page.evaluate(async () => {
-      try {
-        const raw = window.localStorage.getItem('auth');
-        if (!raw) return null;
-        const a = JSON.parse(raw);
-        const tok = typeof a?.token === 'string' ? a.token : (a?.token?.token || a?.token?.accessToken || '');
-        if (!tok) return null;
-        const r = await fetch('https://api.axenthost.com/v5/users/me', {
-          headers: { Authorization: `Bearer ${tok}`, Accept: 'application/json' },
-        });
-        if (!r.ok) return null;
-        const j = await r.json();
-        return j?.credits ?? j?.balance ?? j?.coins ?? j?.user?.credits ?? null;
-      } catch {
-        return null;
+// 读取最新余额（优先使用页面右上角实时角标，其次使用接口捕获值）
+async function fetchFinalBalance(existingPage) {
+  if (existingPage && !existingPage.isClosed()) {
+    const domCredits = await existingPage.evaluate(() => {
+      const vw = window.innerWidth;
+      const candidates = [];
+      for (const el of document.querySelectorAll('a, button, div, span')) {
+        const r = el.getBoundingClientRect();
+        // 严格限定在页面右上角顶栏区域，避开正文里的 "Claim 25 credits in one go"
+        if (r.top >= 0 && r.bottom <= 90 && r.left >= vw - 260 && r.width > 0 && r.width <= 180) {
+          const t = (el.innerText || '').trim();
+          if (/^\d+(?:\.\d+)?$/.test(t)) {
+            candidates.push({ val: Number(t), area: r.width * r.height });
+          }
+        }
       }
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => a.area - b.area);
+      return candidates[0].val;
     }).catch(() => null);
-    if (credits !== null && !Number.isNaN(Number(credits))) {
-      latestKnownBalance = Number(credits);
-      return latestKnownBalance;
+    if (domCredits !== null && !Number.isNaN(domCredits)) {
+      latestKnownBalance = domCredits;
+      return domCredits;
     }
-  } finally {
-    if (openedTemp) await page.close({ runBeforeUnload: false }).catch(() => {});
   }
   return latestKnownBalance;
 }
@@ -955,7 +1029,7 @@ async function claimOnce(page, netState, attemptIndex, isReuse) {
       result.reason === 'cookies-expired-or-not-logged-in';
 
     if (!sessionUnusable) {
-      const finalBalance = await fetchFinalBalance(mainSession.context, activePage);
+      const finalBalance = await fetchFinalBalance(activePage);
       if (finalBalance !== null) {
         result.balance = finalBalance;
         console.log(`[balance] current credits: ${finalBalance}`);
